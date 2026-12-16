@@ -218,7 +218,8 @@ Step 7 must check that the game's `scePadReadState` sees NetPad input. If it doe
    - **`auto`** (Siggi's design): the plugin leaves the "Connect PlayStation VR" dialog alone. `SetupHmdDeviceAsync` reopens it on `UserCanceled` unless `PSVRDeviceManager._debugSkipHmdRequirement` (0x4A) is set. The plugin hooks the managed `HmdSetupDialog.FireHmdSetupDialogCompleted` (Unity calls it with the result), and on `UserCanceled` sets that flag (the manager comes from the `Tick` hook) and turns FPFC on before the game's handler runs. The second `GetCommandLineArgs` call comes after the dialog, so "fpfc" still gets appended and the health warning is skipped. All the FPFC and input hooks are installed at launch either way, and do nothing until FPFC is on.
    - Verified with the PSVR off: `on` → menu with no input; `auto` → real dialog, Circle, menu in FPFC; `off` → no hooks, and the dialog reopens after Circle (stock behaviour). **Not yet verified:** `auto` with the PSVR connected (expected: no dialog, normal VR).
 10. **In level:** FPFC camera in gameplay. Check that the pause menu, level end and results all still work.
-11. **Extras:** crosshair, and optionally the command socket (see "Test loop").
+11. **Extras:** the command socket, optional (see "Test loop").
+   - ~~Crosshair~~: not needed. FPFC already draws a small dot at the screen centre where the pointer is, the same as on PC (Siggi, 2026-12-16). It's too small to see in 640 px screenshots; agents can aim by knowing the pointer is the screen centre.
 
 ## Repo layout
 
