@@ -1,11 +1,10 @@
 // Step 5: switch on the game's built-in FPFC (see PLAN.md "Chosen approach").
 //
-// 1. FirstPersonFlyingControllerEnableHandler.InstallDependencies is wrapped: after the original
-//    runs, FPFC is forced on if the "fpfc" option didn't enable it. This is what actually turns
-//    FPFC on in patch 2.04 (verified on the console, ~21 s after launch).
-// 2. CustomizableEnvironmentCommandLineArgsProvider.GetCommandLineArgs() gets "fpfc" appended, as
-//    the PC launch option would. The PS4 build has never been seen calling it; kept in case a
-//    later code path does.
+// 1. CommandLineParser.GetCommandLineArgs() gets "fpfc" appended, as the PC launch option would
+//    (called ~8.8 s after launch). On PS4 that option turns FPFC on, skips the health warning,
+//    and makes PSVRDeviceManager skip its headset requirement (_debugSkipHmdRequirement).
+// 2. FirstPersonFlyingControllerEnableHandler.InstallDependencies is wrapped as a fallback: if the
+//    option somehow didn't enable FPFC, it is forced on after the original runs.
 // 3. FirstPersonFlyingController.OnEnable is wrapped: once FPFC is on, the PSVR loader is told
 //    DisableVRAndEnable2DReprojection(). FPFC fixes the camera but XR keeps running, so PSVR's
 //    reprojection warped every other output frame by the headset motion (visible on the TV).
@@ -178,9 +177,10 @@ int fpfc_install_hooks(void)
 
     g_string_class = bridge_find_class("mscorlib", "System", "String");
 
-    const MethodInfo *get_args = bridge_find_method(NULL, "BGLib.AppFlow.Initialization",
-                                                    "CustomizableEnvironmentCommandLineArgsProvider",
-                                                    "GetCommandLineArgs", 0);
+    // The source of every parsed command line (CustomizableEnvironmentCommandLineArgsProvider and
+    // ParseEnvironmentCommandLine both call it).
+    const MethodInfo *get_args = bridge_find_method("BGLib.DotnetExtension", "BGLib.DotnetExtension.CommandLine",
+                                                    "CommandLineParser", "GetCommandLineArgs", 0);
     if (!hook_install("GetCommandLineArgs", method_ptr(get_args), (void *)hook_GetCommandLineArgs,
                       (void **)&orig_GetCommandLineArgs))
         failed++;
