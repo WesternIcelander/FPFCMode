@@ -17,9 +17,9 @@ The main user is the CustomMaps mod (`../CustomMaps/`). Agents working on it sho
 |---|---|
 | Game dump | ✅ Complete: `../GameDump/CUSA12878-app0` (base) and `../GameDump/CUSA12878-patch0` (2.04) |
 | Build environment | ✅ Docker Desktop 28.5 (Hyper-V backend). ✅ Build image `ps4-goldhen-build` (`docker/Dockerfile`, wrapper `docker/build.sh`) builds GoldHEN's plugin template |
-| Console access | ✅ `ps4` MCP server: FTP, klog, screenshots and console status checked and working. ⬜ App launch, package install and the virtual pad not tried yet |
+| Console access | ✅ `ps4` MCP: FTP, klog, screenshots, app launch/quit, virtual pad (attach first, see "Test loop") all used successfully |
 | IL2CPP dump | ✅ Done (step 3): PS4 dump + PC decompile, built-in FPFC confirmed present |
-| Plugin code | ⬜ Not started |
+| Plugin code | ✅ Step 4: hello-world plugin runs in the game, il2cpp name lookup verified against the dump. ⬜ Step 5 next |
 
 ## Environment
 
@@ -129,10 +129,16 @@ Address convention: dump addresses are offsets from the load base of `Il2cppUser
 
 ### Test loop (agents, no human needed)
 
-1. Build in Docker → `ftp_upload` the `.prx` to `/data/GoldHEN/plugins/` and register it in `plugins.ini`.
-2. `klog_start` → `app_launch CUSA12878`.
+1. `docker/build.sh` → `ftp_upload bin/fpfc.prx` to `/data/GoldHEN/plugins/fpfc.prx`. `plugins.ini` already has `[CUSA12878]` + that path.
+2. `app_quit CUSA12878` (only if the game is healthy, see below) → `app_launch CUSA12878`.
 3. Drive it with the `pad_*` virtual DualShock 4 (once FPFC exists, also for camera and pointer).
-4. `ps4_screenshot` to see the result, and `klog_read grep=FPFC` for logs.
+4. `ps4_screenshot` to see the result, and **`ftp_read_text /data/beatsaber/fpfc.log`** for the plugin log.
+
+Lessons from step 4 (2026-12-16):
+- **Plugin logging goes to `/data/beatsaber/fpfc.log`, not klog.** On this retail console, neither `printf` (GoldHEN `TTYRedirect = 0`) nor `sceKernelDebugOutText` from the game process reaches the klog server. klog still shows system events such as `launchApp`, `notifyAppCrash` and GoldHEN's own lines. The file is truncated at each game start.
+- **NetPad: attach first.** Run `pad_start` + `pad_attach` on the home screen *before* `klog_start` and before launching the game. When attach fails, it leaves an orphan controller that blocks the physical pad behind a "Who is using this controller?" prompt. Clearing that needs a console reboot (rest mode isn't enough). If a reboot is needed, unplug the physical controller first so the virtual one gets player 1.
+- **Don't `app_quit` a crashed game.** After the first crash, `app_quit` got no reply and the console dropped off the network until rebooted. If klog shows `notifyAppCrash`, empty `plugins.ini` and ask the user instead.
+- **No PSVR → "Connect PlayStation VR" dialog.** The game opens it repeatedly (the player imports `libSceHmdSetupDialog`), and Cancel just reopens it. The game process and the plugin still run behind it, so steps 4–5 can be tested headset-less. Anything that needs the menu needs the PSVR connected, or a native bypass (see risk 3).
 
 Step 7 must check that the game's `scePadReadState` sees NetPad input. If it does, the whole FPFC flow is scriptable. A command socket in the plugin (`start-level <id> <difficulty>`, etc.) then becomes optional.
 
@@ -155,9 +161,20 @@ Step 7 must check that the game's `scePadReadState` sees NetPad input. If it doe
    - **PC decompile:** ilspycmd 11.3 at `../Tools/ilspycmd/`, run with `DOTNET_ROLL_FORWARD=Major`. Output: `../Analysis/PC-1.40.6/`.
      - Between 1.40.5 and 1.40.6, only three `Main.dll` classes differ, and none are FPFC classes. `PauseController.GetDefaultPausedState` gained the `hasVrFocus` check.
    - `../Analysis/` and `../Tools/` are outside this repo and shared with CustomMaps.
-4. **Hello-world plugin** (in the shared bridge; this is also CustomMaps' HANDOFF step 5).
-   - `module_start` spawns a thread that waits for the IL2CPP module and `il2cpp_init`, resolves `il2cpp_*`, and logs one resolved method to klog.
-   - Optionally, also dump all classes and methods to `/data/beatsaber/il2cpp-dump.txt` as the runtime-dumper fallback.
+4. ✅ **Hello-world plugin.** Done 2026-12-16. `src/main.c`, `src/log.c`, and the bridge in `src/bridge/` (keep it FPFC-free so CustomMaps can reuse it; move it to `../Shared/` once that has a repo). Verified on the console:
+
+   ```
+   1.185 [FPFC] loaded v1 (99b9615) into CUSA12878 02.04 pid=90
+   1.933 [FPFC] module Il2CppUserAssemblies.prx handle=168 base=0x806c0000 code_size=0x3f54000 (after ~50 ms)
+   1.933 [FPFC] il2cpp API resolved, 0 failed
+   2.187 [FPFC] IL2CPP runtime ready after ~250 ms, domain=2b42d7fc0, thread attached
+   2.189 [FPFC] FirstPersonFlyingControllerEnableHandler.InstallDependencies at 82265c50 (rva 0x1ba5c50, dump 0x1ba5c50) -> MATCH
+   ```
+
+   - **Name lookup and the offline dump agree:** runtime address − module base = dump address. `il2cpp_get_corlib` polling detects `il2cpp_init` safely.
+   - **The entry points need `force_align_arg_pointer`.** GoldHEN calls `plugin_load` with a misaligned stack, and with `-O2` the first aligned SSE store crashed the game (this is what took the console down).
+   - **Timing:** the runtime is ready about 2.2 s into the process, so step 5's hooks must be installed right then (no sleeps) to beat `BSAppInit`.
+   - **Hooking needs a RIP-relative-safe detour.** GoldHEN's `Detour` copies the first 14 bytes verbatim, which breaks IL2CPP prologues that begin with `[rip+X]` loads. Write a relocating detour in the bridge for step 5: trampoline within ±2 GB of the target, with disp32 / rel32 fix-ups via HDE64.
 5. **Turn on the built-in FPFC.** Hook `CustomizableEnvironmentCommandLineArgsProvider.GetCommandLineArgs` → `{"fpfc"}` (fallback: `InstallDependencies` + `set_flyingControllerEnabled(true)`). This also proves the hooking works.
    - Check with a screenshot that the view is now mono, at eye height (0, 1.7, 0), and no longer follows the headset.
    - Log whether `FirstPersonFlyingControllerEnableHandler` actually exists in the PS4 menu scene. Its `InstallDependencies` should be called.
@@ -188,7 +205,7 @@ FPFCMode/
 
 1. **Dump tools vs the PS4 PRX.** They may need header patching or manual registration addresses. The runtime dumper is the fallback.
 2. **Native pose application.** If the PSVR XR plugin sets the camera pose below the managed layer, managed hooks won't be enough. Then hook `PSVRXRSDKPlugin.prx` or the `sceVrTracker` / `sceHmd` pose reads (e.g. `sceVrTrackerGetResult`). That's more invasive, but it doesn't depend on the game's code.
-3. **PSVR connected but not worn** is the target setup. Running without the PSVR attached at all is a non-goal unless it comes for free.
+3. **PSVR connected but not worn** is the target setup. Without the PSVR attached, the game loops on the system "Connect PlayStation VR" dialog (confirmed in step 4). Bypassing that would mean hooking the native `sceHmd*` / `sceHmdSetupDialog*` imports in `eboot.bin` (GoldHEN can hook imports) to report a connected headset. It's doable, but there would be no tracking data behind it, and it's a separate piece of work. Siggi's call: keep the PSVR connected for menu tests, or add the bypass as an extra step.
 4. **Pad conflicts.** The game or system may already react to some buttons. Choose mappings that don't collide, and swallow input while FPFC is active.
 5. **NetPad visibility.** If the game doesn't see the virtual pad through `scePadReadState`, agent-driven testing needs the command socket instead.
 6. **Plugin load timing.** GoldHEN loads plugins early, so wait for the IL2CPP module and for `il2cpp_init` to finish.
