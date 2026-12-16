@@ -199,6 +199,7 @@ Step 7 must check that the game's `scePadReadState` sees NetPad input. If it doe
 6. **Presence:** hook the `PSVRHelper` focus/mounted getters and suppress the focus-captured/unmounted events while FPFC is on. No pause with the headset on the desk, and a level doesn't start paused.
 7. **Input:**
    - Hook `Input.GetKey` (WASD/Space/Ctrl from the DS4 left stick and L1/R1) and `Input.GetMouseButton(0)` (R2).
+   - **Scrolling:** the mouse wheel doesn't scroll scroll views on PS4 (reported by Siggi). Menus scroll from `VRController.thumbstick` (`VRInputModule`: `scrollDelta = thumbstick`), which comes from `IVRPlatformHelper.GetThumbstickValue`. On PC without a VR runtime that is `DevicelessVRHelper`, which returns `Input.GetAxis("Mouse ScrollWheel")`; on PS4 it's `PSVRHelper`, which returns zero. Hook `PSVRHelper.GetThumbstickValue` (returns a `Vector2`, in xmm0) to return the mouse wheel plus a DS4 stick.
    - ✅ A USB mouse works with no plugin help (reported by Siggi 2026-12-16, at the main menu with the PSVR off): Unity's `Mouse.current` sees the PS4 mouse (`libSceMouse`). Still add right-stick look so the DS4 / NetPad can drive the view.
    - Check that NetPad (virtual pad) input reaches the plugin.
 8. **Menu pointer + click:** Solo → level pack → level → Play, using only the mouse or DS4, and also driven by an agent with the virtual pad.
