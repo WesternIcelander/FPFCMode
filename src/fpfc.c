@@ -6,7 +6,10 @@
 // 2. CustomizableEnvironmentCommandLineArgsProvider.GetCommandLineArgs() gets "fpfc" appended, as
 //    the PC launch option would. The PS4 build has never been seen calling it; kept in case a
 //    later code path does.
-// 3. FirstPersonFlyingController.OnEnable is wrapped to log that FPFC really turned on.
+// 3. FirstPersonFlyingController.OnEnable is wrapped: once FPFC is on, the PSVR loader is told
+//    DisableVRAndEnable2DReprojection(). FPFC fixes the camera but XR keeps running, so PSVR's
+//    reprojection warped every other output frame by the headset motion (visible on the TV).
+//    In 2D mode the TV gets a plain mono picture and the headset shows a floating screen.
 
 #include "fpfc.h"
 
@@ -37,6 +40,14 @@ typedef void (*OnEnable_fn)(void *self, const MethodInfo *);
 static GetArgs_fn orig_GetCommandLineArgs;
 static InstallDeps_fn orig_InstallDependencies;
 static OnEnable_fn orig_OnEnable;
+
+typedef void *(*GetStatic_fn)(const MethodInfo *);
+typedef void *(*GetObj_fn)(void *self, const MethodInfo *);
+static GetBool_fn orig_EnableVR;
+static const MethodInfo *g_xr_instance;   // XRGeneralSettings.get_Instance (static)
+static const MethodInfo *g_xr_manager;    // XRGeneralSettings.get_Manager
+static const MethodInfo *g_xr_loader;     // XRManagerSettings.get_activeLoader
+static const MethodInfo *g_disable_vr;    // PSVRLoader.DisableVRAndEnable2DReprojection
 
 static Il2CppClass *g_string_class;
 static const MethodInfo *g_get_enabled; // FirstPersonFlyingControllerEnableHandler.get_flyingControllerEnabled
@@ -96,11 +107,38 @@ static void hook_InstallDependencies(void *self, CommandLineParserResult result,
     }
 }
 
+static void enter_2d_mode(void)
+{
+    if (!g_xr_instance || !g_xr_manager || !g_xr_loader || !g_disable_vr) {
+        LOG("2D mode: XR methods missing (%p %p %p %p)", (void *)g_xr_instance, (void *)g_xr_manager,
+            (void *)g_xr_loader, (void *)g_disable_vr);
+        return;
+    }
+    void *settings = ((GetStatic_fn)g_xr_instance->methodPointer)(g_xr_instance);
+    void *manager = settings ? ((GetObj_fn)g_xr_manager->methodPointer)(settings, g_xr_manager) : NULL;
+    void *loader = manager ? ((GetObj_fn)g_xr_loader->methodPointer)(manager, g_xr_loader) : NULL;
+    Il2CppClass *klass = loader ? *(Il2CppClass **)loader : NULL;
+    const char *name = klass && il2cpp.class_get_name ? il2cpp.class_get_name(klass) : "?";
+    LOG("2D mode: XRGeneralSettings=%p manager=%p activeLoader=%p (%s)", settings, manager, loader, name);
+    if (!loader || strcmp(name, "PSVRLoader") != 0)
+        return;
+    bool ok = ((GetBool_fn)g_disable_vr->methodPointer)(loader, g_disable_vr);
+    LOG("2D mode: DisableVRAndEnable2DReprojection -> %d", ok);
+}
+
 static void hook_OnEnable(void *self, const MethodInfo *mi)
 {
     LOG("FirstPersonFlyingController.OnEnable(%p): FPFC is turning on", self);
     orig_OnEnable(self, mi);
     LOG("FirstPersonFlyingController.OnEnable done");
+    enter_2d_mode();
+}
+
+static bool hook_EnableVR(void *self, const MethodInfo *mi)
+{
+    bool r = orig_EnableVR(self, mi);
+    LOG("PSVRLoader.EnableVRAndDisable2DReprojection(%p) called by the game -> %d", self, r);
+    return r;
 }
 
 static uintptr_t method_ptr(const MethodInfo *m) { return m ? (uintptr_t)m->methodPointer : 0; }
@@ -130,6 +168,19 @@ int fpfc_install_hooks(void)
 
     const MethodInfo *on_enable = bridge_find_method("Main", "", "FirstPersonFlyingController", "OnEnable", 0);
     if (!hook_install("FPFC.OnEnable", method_ptr(on_enable), (void *)hook_OnEnable, (void **)&orig_OnEnable))
+        failed++;
+
+    g_xr_instance = bridge_find_method("Unity.XR.Management", "UnityEngine.XR.Management", "XRGeneralSettings",
+                                       "get_Instance", 0);
+    g_xr_manager = bridge_find_method("Unity.XR.Management", "UnityEngine.XR.Management", "XRGeneralSettings",
+                                      "get_Manager", 0);
+    g_xr_loader = bridge_find_method("Unity.XR.Management", "UnityEngine.XR.Management", "XRManagerSettings",
+                                     "get_activeLoader", 0);
+    g_disable_vr = bridge_find_method("Unity.XR.PSVR", "UnityEngine.PS4.XR", "PSVRLoader",
+                                      "DisableVRAndEnable2DReprojection", 0);
+    const MethodInfo *enable_vr = bridge_find_method("Unity.XR.PSVR", "UnityEngine.PS4.XR", "PSVRLoader",
+                                                     "EnableVRAndDisable2DReprojection", 0);
+    if (!hook_install("PSVRLoader.EnableVR", method_ptr(enable_vr), (void *)hook_EnableVR, (void **)&orig_EnableVR))
         failed++;
 
     LOG("FPFC hooks installed, %d failed", failed);

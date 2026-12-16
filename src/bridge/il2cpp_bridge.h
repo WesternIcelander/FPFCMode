@@ -35,6 +35,7 @@ typedef struct Il2CppApi {
     uintptr_t (*array_length)(Il2CppArray *);
     uint16_t *(*string_chars)(Il2CppString *);
     int32_t (*string_length)(Il2CppString *);
+    const char *(*class_get_name)(Il2CppClass *);
     void (*gc_wbarrier_set_field)(Il2CppObject *, void **, void *); // optional
 } Il2CppApi;
 
