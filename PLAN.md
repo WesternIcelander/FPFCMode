@@ -16,7 +16,7 @@ The main user is the CustomMaps mod (`../CustomMaps/`). Agents working on it sho
 | Area | State |
 |---|---|
 | Game dump | ✅ Complete: `../GameDump/CUSA12878-app0` (base) and `../GameDump/CUSA12878-patch0` (2.04) |
-| Build environment | ✅ Docker Desktop 28.5 (Hyper-V backend) installed, `D:` bind mounts work. ⬜ Build image not written yet |
+| Build environment | ✅ Docker Desktop 28.5 (Hyper-V backend). ✅ Build image `ps4-goldhen-build` (`docker/Dockerfile`, wrapper `docker/build.sh`) builds GoldHEN's plugin template |
 | Console access | ✅ `ps4` MCP server: FTP, klog, screenshots and console status checked and working. ⬜ App launch, package install and the virtual pad not tried yet |
 | IL2CPP dump | ⬜ Not started |
 | Plugin code | ⬜ Not started |
@@ -117,7 +117,7 @@ Step 7 must check that the game's `scePadReadState` sees NetPad input. If it doe
 ## Steps
 
 1. ~~**Fix the dump.**~~ Done.
-2. **Build image.** Write `docker/Dockerfile`, mirroring the GoldHEN Plugins SDK's own CI:
+2. ✅ **Build image.** Done 2026-12-16. Pinned: toolchain `illusionyy/OpenOrbis-PS4-Toolchain` release `0.0.1.560-66f503f` (the illusion0001 repo redirects there), GoldHEN_Plugins_SDK `bcea3c7`, Ubuntu clang 18.1.3. Smoke test: GoldHEN_Plugins_Repository `plugin_template` (commit `998fe03`) builds a 53 KB `.prx`. Plugins link `$GOLDHEN_SDK/build/crtprx.o` + `libGoldHEN_Hook.a` like that template. Run `docker/build.sh [make args]`. Original spec: write `docker/Dockerfile`, mirroring the GoldHEN Plugins SDK's own CI:
    - `ubuntu:24.04` with `clang lld llvm make git curl`.
    - The **illusion0001 OpenOrbis fork**'s `toolchain.tar.gz`, with `OO_PS4_TOOLCHAIN` set.
    - **GoldHEN_Plugins_SDK** cloned at a pinned commit and `make install`ed into the toolchain.
