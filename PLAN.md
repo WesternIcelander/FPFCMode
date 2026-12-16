@@ -18,7 +18,7 @@ The main user is the CustomMaps mod (`../CustomMaps/`). Agents working on it sho
 | Game dump | ✅ Complete: `../GameDump/CUSA12878-app0` (base) and `../GameDump/CUSA12878-patch0` (2.04) |
 | Build environment | ✅ Docker Desktop 28.5 (Hyper-V backend). ✅ Build image `ps4-goldhen-build` (`docker/Dockerfile`, wrapper `docker/build.sh`) builds GoldHEN's plugin template |
 | Console access | ✅ `ps4` MCP server: FTP, klog, screenshots and console status checked and working. ⬜ App launch, package install and the virtual pad not tried yet |
-| IL2CPP dump | ⬜ Not started |
+| IL2CPP dump | ✅ Done (step 3): PS4 dump + PC decompile, built-in FPFC confirmed present |
 | Plugin code | ⬜ Not started |
 
 ## Environment
@@ -81,16 +81,38 @@ GoldHEN plugin (fpfc.prx, OpenOrbis C/C++)
 
 **One shared bridge.** CustomMaps needs the same bootstrap, lookup, hooking and logging. Put it in `../Shared/il2cpp-bridge/` as a static library linked into both `.prx` files. Agree on this with the CustomMaps agent before either side writes its own copy.
 
-### Check first: the built-in FPFC
+### Chosen approach: switch on the built-in FPFC (step 3 result)
 
-PC Beat Saber has its own FPFC. In 1.40.6 it is in `Main.dll` (`FirstPersonFlyingController`, `FirstPersonFlyingControllerEnableHandler`, `FpfcData`, `kKeyToToggleFPFC`), `GameInit.dll` (`_launchingWithFPFCEnabled`, `kFPFCOption`) and `BeatSaber.Init.dll` (`kFPFCOption`). **The PS4 metadata contains all of these names too** (checked 2026-12-16 with a string search of `global-metadata.dat`), so the classes survived. Their method bodies may still be stripped; the IL2CPP dump will show. If they are intact, the plugin may only need to:
+Details are in `docs/pc-fpfc.md` (PC 1.40.6 decompile) and `docs/ps4-il2cpp-findings.md` (PS4 dump). The built-in FPFC is fully compiled into the PS4 build, with method bodies:
 
-1. Force the argument check to true, or call the setup it triggers.
-2. Fill PS4 gaps, such as mouse and DS4 input instead of a keyboard.
+- **`FirstPersonFlyingController`** is the whole feature: one component.
+  - `OnEnable` disables both `VRController`s, the camera's `TrackedPoseDriver` and `VRCenterAdjust`, sets `stereoTargetEye = None`, sets `mouseMode = true` on the controllers, and pins them to the camera.
+  - `Update` moves the rig with legacy `Input.GetKey` (W/A/S/D, Space, Ctrl) and looks with InputSystem `Mouse.current.delta`.
+  - Menu clicks come from `VRController.triggerValue`, which is `Input.GetMouseButton(0)` in mouse mode. The pointer ray goes through the screen centre.
+- **`FirstPersonFlyingControllerEnableHandler.InstallDependencies`** (PS4 `0x01BA5C50`) is the only thing that enables it at startup: `enabled = commandLineParserResult.Contains(BSAppInit.kFPFCOption)`.
+  - The option strings are `"fpfc"` and `"-fpfc"`.
+  - The handler has no `Update` on PC or PS4, so the F11 constant is unused and there's no built-in runtime toggle.
+- Arguments come from `CustomizableEnvironmentCommandLineArgsProvider.GetCommandLineArgs` (PS4 `0x003D9870`). `PS4AppInit.TransitionToNextScene` also treats `fpfc` like an app restart (skips the intro / health warning).
 
-Confirm the method bodies in step 3 before building anything custom. Likely entry points: hook the code that reads `_launchingWithFPFCEnabled` / `kFPFCOption` so it returns true, and check whether `kKeyToToggleFPFC` (a keyboard key) can be fed from the mouse or DS4.
+So the plugin's core job is:
 
-### Custom implementation (if the shortcut doesn't pan out)
+1. **Turn FPFC on.**
+   - Preferred: hook `CustomizableEnvironmentCommandLineArgsProvider.GetCommandLineArgs` to return `{"fpfc"}` (`il2cpp_array_new` + `il2cpp_string_new`). That also gives the faster startup path.
+   - Fallback: hook `InstallDependencies`, call the original, then call `set_flyingControllerEnabled(true)` (`0x01BA5BF0`).
+   - The runtime toggle (L3+R3) flips the same property.
+2. **Fake focus.** FPFC does *not* bypass focus pauses:
+   - `PauseController` pauses on `inputFocusWasCapturedEvent`, `hmdUnmountedEvent` and `OnApplicationPause`, and a level starts paused unless `hasInputFocus && hasVrFocus`.
+   - On PS4 the helper is `PSVRHelper`, with fields `_hasInputFocus` `0x70`, `_hasVrFocus` `0x71` and `_isMounted` `0x72`, getters, and `Update` `0x01981780`.
+   - While FPFC is on: force the focus/mounted getters to true and stop the unmount/focus-captured events from firing.
+3. **Feed input.** The PS4 has no keyboard, so WASD/Space/Ctrl will never be pressed.
+   - Hook `Input.GetKey` (shared body with `GetKeyInt`, PS4 `0x02EC91C0`) and answer for those keys from the DS4 left stick and L1/R1.
+   - For look: test whether a USB mouse drives InputSystem `Mouse.current`. If not, or for the DS4 right stick, add the look delta in a hook on `FirstPersonFlyingController.Update` / `MouseLook.LookRotation` (`0x01BA5220`).
+   - Clicks: `Input.GetMouseButton(0)` (`0x02EC92B0`) for the mouse, and answer it from R2 for the DS4.
+4. Scrolling and the menu button go through the platform helper (`PSVRHelper`). Map them from the DS4 later if needed.
+
+Address convention: dump addresses are offsets from the load base of `Il2cppUserAssemblies.prx`. Even so, resolve methods by name at runtime with the il2cpp API, and keep addresses only as cross-checks. IL2CPP methods take a hidden trailing `MethodInfo*`. Some bodies are shared between methods (e.g. `GetKey`/`GetKeyInt`), so hooking one hooks both.
+
+### Fallback: custom implementation (only if the built-in FPFC misbehaves on PS4)
 
 - **Camera:** hook a per-frame point that runs after XR tracking is applied: the game's camera/origin `LateUpdate`, `TrackedPoseDriver`, or `Application.onBeforeRender`. Overwrite the camera's local pose there. If the XR plugin re-applies the HMD pose natively, try `XRDevice.DisableAutoXRCameraTracking(camera, true)` if it survived stripping. Failing that, hook the head-node pose reads (`InputTracking` / `InputDevices`), and as a last resort `sceVrTracker` / `PSVRXRSDKPlugin`.
 - **Mouse:** `sceMouseRead`, or Unity's `Input.mousePosition` / `GetMouseButton` if the player forwards the PS4 mouse. Mouse moves the view, left click is the trigger, right click is the second trigger.
@@ -126,21 +148,26 @@ Step 7 must check that the game's `scePadReadState` sees NetPad input. If it doe
    - Done when the SDK's sample plugin builds.
 
    Don't use the official `openorbisofficial/toolchain` image: it's stuck at v0.5.1 (2020).
-3. **IL2CPP dump + PC reference.**
-   - Run **Il2CppInspectorRedux** or **Cpp2IL** on the patch `Il2cppUserAssemblies.prx` + metadata v31. Stock Il2CppDumper doesn't fully support v31.
-     - If the tools reject the SCE ELF: patch `e_type` to `ET_DYN` in a copy, or give them the registration addresses found in Ghidra.
-     - If that also fails, use the runtime dumper from step 4.
-   - Decompile the local PC installs (see Environment) with ILSpy. Start with `Main.dll`, `GameInit.dll` and `BeatSaber.Init.dll`.
-   - Map out, and check against the PS4 dump: the FPFC path, the controller input / platform helper path, the unmount pause, and `VRInputModule`.
-   - Record what exists and what was stripped in `docs/`.
+3. ✅ **IL2CPP dump + PC reference.** Done 2026-12-16. Result: "Chosen approach" above. Findings are in `docs/pc-fpfc.md` and `docs/ps4-il2cpp-findings.md`.
+   - **PS4 dump:** Il2CppInspectorRedux 2026.2 read the unmodified `.prx` + v31 metadata. The `.prx` `e_type` is actually `0xFE18`. CodeRegistration is at `0x4000538`, MetadataRegistration at `0x418B660`. Cpp2IL 2022.1.0-pre21 failed to find CodeRegistration.
+     - Output: `../Analysis/CUSA12878-2.04/il2cpp/` (`redux/cs/il2cpp.cs`, `redux/il2cpp.json`, `redux/il2cpp.h`). Its README has the regeneration commands.
+     - Tools: `../Tools/`.
+   - **PC decompile:** ilspycmd 11.3 at `../Tools/ilspycmd/`, run with `DOTNET_ROLL_FORWARD=Major`. Output: `../Analysis/PC-1.40.6/`.
+     - Between 1.40.5 and 1.40.6, only three `Main.dll` classes differ, and none are FPFC classes. `PauseController.GetDefaultPausedState` gained the `hasVrFocus` check.
+   - `../Analysis/` and `../Tools/` are outside this repo and shared with CustomMaps.
 4. **Hello-world plugin** (in the shared bridge; this is also CustomMaps' HANDOFF step 5).
    - `module_start` spawns a thread that waits for the IL2CPP module and `il2cpp_init`, resolves `il2cpp_*`, and logs one resolved method to klog.
    - Optionally, also dump all classes and methods to `/data/beatsaber/il2cpp-dump.txt` as the runtime-dumper fallback.
-5. **Hook one method** by name (e.g. the main menu's `DidActivate`) and log each call. This proves the GoldHEN `HOOK_INIT`/`HOOK` detours work.
-6. **Presence:** no pause with the headset on the desk.
-7. **Camera:** mouse and right-stick look, left-stick move. Check with a screenshot that the HMD pose no longer moves the view. Check that NetPad input reaches the plugin.
+5. **Turn on the built-in FPFC.** Hook `CustomizableEnvironmentCommandLineArgsProvider.GetCommandLineArgs` → `{"fpfc"}` (fallback: `InstallDependencies` + `set_flyingControllerEnabled(true)`). This also proves the hooking works.
+   - Check with a screenshot that the view is now mono, at eye height (0, 1.7, 0), and no longer follows the headset.
+   - Log whether `FirstPersonFlyingControllerEnableHandler` actually exists in the PS4 menu scene. Its `InstallDependencies` should be called.
+6. **Presence:** hook the `PSVRHelper` focus/mounted getters and suppress the focus-captured/unmounted events while FPFC is on. No pause with the headset on the desk, and a level doesn't start paused.
+7. **Input:**
+   - Hook `Input.GetKey` (WASD/Space/Ctrl from the DS4 left stick and L1/R1) and `Input.GetMouseButton(0)` (R2).
+   - Check whether a USB mouse moves the view through `Mouse.current`. Add right-stick look.
+   - Check that NetPad (virtual pad) input reaches the plugin.
 8. **Menu pointer + click:** Solo → level pack → level → Play, using only the mouse or DS4, and also driven by an agent with the virtual pad.
-9. **Toggle + config:** L3+R3 toggle, and `fpfc.ini` with `enabled_on_start`, `look_sensitivity`, `move_speed`, `invert_y`, `mouse`.
+9. **Toggle + config:** L3+R3 toggle (flips `flyingControllerEnabled`), and `fpfc.ini` with `enabled_on_start`, `look_sensitivity`, `move_speed`, `invert_y`.
 10. **In level:** FPFC camera in gameplay. Check that the pause menu, level end and results all still work.
 11. **Extras:** crosshair, and optionally the command socket (see "Test loop").
 
@@ -171,8 +198,8 @@ FPFCMode/
 
 | Need | Tool | Notes |
 |---|---|---|
-| IL2CPP dump | **Il2CppInspectorRedux** and/or **Cpp2IL** | .NET is already installed |
+| IL2CPP dump | ✅ **Il2CppInspectorRedux 2026.2** in `../Tools/` | Cpp2IL pre21 is also there but failed on this PRX |
 | Disassembler | **Ghidra** + a PS4 loader (e.g. GhidraOrbis) | Java 25 is installed (Ghidra 11.x needs JDK 21+). For native XR paths and fallback addresses |
-| PC reference | **ILSpy** (`dotnet tool install -g ilspycmd`, or the GUI) | PC 1.40.5 and 1.40.6 are already installed (see Environment), so DepotDownloader isn't needed |
+| PC reference | ✅ **ilspycmd 11.3** in `../Tools/ilspycmd/` | Run with `DOTNET_ROLL_FORWARD=Major` |
 
 The OpenOrbis toolchain and the GoldHEN SDK live in the Docker image, so nothing else is needed on Windows. CustomMaps uses the same image and tools.
