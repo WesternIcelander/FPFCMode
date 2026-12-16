@@ -126,12 +126,41 @@ static void enter_2d_mode(void)
     LOG("2D mode: DisableVRAndEnable2DReprojection -> %d", ok);
 }
 
+static const MethodInfo *core(const char *klass, const char *method)
+{
+    return bridge_find_method("UnityEngine.CoreModule", "UnityEngine", klass, method, 0);
+}
+
+typedef void (*SetInt_fn)(void *, int, const MethodInfo *);
+typedef void (*SetFloat_fn)(void *, float, const MethodInfo *);
+
+// FPFC's OnEnable sets the camera to mono at _cameraFov, but while XR was still on Unity kept the
+// stereo settings (stereoTargetEye stayed Both, FOV stayed the headset's). Apply them again in 2D.
+static void reapply_camera(void *fpfc)
+{
+    uint8_t *p = fpfc;
+    void *cam = *(void **)(p + 0x30); // FirstPersonFlyingController._camera
+    float fov = *(float *)(p + 0x38); // _cameraFov
+    const MethodInfo *se = bridge_find_method("UnityEngine.CoreModule", "UnityEngine", "Camera", "set_stereoTargetEye", 1);
+    const MethodInfo *fv = bridge_find_method("UnityEngine.CoreModule", "UnityEngine", "Camera", "set_fieldOfView", 1);
+    const MethodInfo *ra = core("Camera", "ResetAspect");
+    if (!cam || !se || !fv || !ra) {
+        LOG("camera: can't re-apply (cam=%p %p %p %p)", cam, (void *)se, (void *)fv, (void *)ra);
+        return;
+    }
+    ((SetInt_fn)se->methodPointer)(cam, 0 /* StereoTargetEyeMask.None */, se);
+    ((SetFloat_fn)fv->methodPointer)(cam, fov, fv);
+    ((OnEnable_fn)ra->methodPointer)(cam, ra);
+    LOG("camera: re-applied mono, fov %.1f", fov);
+}
+
 static void hook_OnEnable(void *self, const MethodInfo *mi)
 {
     LOG("FirstPersonFlyingController.OnEnable(%p): FPFC is turning on", self);
     orig_OnEnable(self, mi);
     LOG("FirstPersonFlyingController.OnEnable done");
     enter_2d_mode();
+    reapply_camera(self);
 }
 
 static bool hook_EnableVR(void *self, const MethodInfo *mi)
