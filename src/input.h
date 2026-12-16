@@ -3,3 +3,10 @@
 // Installs the hooks that map the DualShock 4 onto FPFC's mouse/keyboard inputs (src/input.c).
 // Call from the IL2CPP ready callback. Returns the number of hooks that failed.
 int input_install_hooks(void);
+
+#include <stdbool.h>
+#include "ui.h"
+
+// The FPFC look state from the last MouseLook.LookRotation call, if that was in the last 200 ms
+// (it only runs while the FPFC camera is active: menus, not gameplay). Otherwise zeroes, false.
+bool input_look_frame(UiFrame *out);

@@ -38,6 +38,7 @@
 
 #include "bridge/hook.h"
 #include "bridge/il2cpp_bridge.h"
+#include "cmd.h"
 #include "config.h"
 #include "fpfc.h"
 #include "log.h"
@@ -131,6 +132,19 @@ static void pad_poll(void)
     g_pad.r2 = d.analogButtons.r2;
 }
 
+static UiFrame g_look;     // the last MouseLook.LookRotation call (FPFC camera control)
+static uint64_t g_look_us; // ... and when
+
+bool input_look_frame(UiFrame *out)
+{
+    bool fresh = g_look_us && sceKernelGetProcessTime() - g_look_us < 200000;
+    if (fresh)
+        *out = g_look;
+    else
+        memset(out, 0, sizeof(*out));
+    return fresh;
+}
+
 static bool pad_button(uint32_t mask) { return g_pad.valid && (g_pad.buttons & mask); }
 
 static Quat quat_mul(Quat a, Quat b)
@@ -147,6 +161,11 @@ static Quat quat_mul(Quat a, Quat b)
 static void hook_LookRotation(void *self, void *character, void *camera, const MethodInfo *mi)
 {
     pad_poll();
+    // For the command socket (run from PSVRDeviceManager.Tick, every frame in every scene).
+    g_look.mouselook = self;
+    g_look.character = character;
+    g_look.camera = camera;
+    g_look_us = sceKernelGetProcessTime();
     uint64_t now = sceKernelGetProcessTime();
     float dt = g_pad.last_frame_us ? (float)(now - g_pad.last_frame_us) / 1e6f : 0.0f;
     g_pad.last_frame_us = now;
@@ -192,6 +211,8 @@ static bool icall_GetKeyInt(int key)
 static bool icall_GetMouseButton(int button)
 {
     if (orig_GetMouseButton(button))
+        return true;
+    if (button == 0 && ui_click_pressed())
         return true;
     return button == 0 && g_pad.valid && (g_pad.r2 > 128 || (g_pad.buttons & ORBIS_PAD_BUTTON_R2));
 }

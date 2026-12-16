@@ -15,6 +15,7 @@ typedef struct Il2CppThread Il2CppThread;
 typedef struct Il2CppObject Il2CppObject;
 typedef struct Il2CppString Il2CppString;
 typedef struct Il2CppArray Il2CppArray;
+typedef struct Il2CppType Il2CppType;
 
 // MethodInfo layout (metadata v29-v31): the native code pointer is the first field.
 typedef struct MethodInfo {
@@ -39,6 +40,13 @@ typedef struct Il2CppApi {
     void (*add_internal_call)(const char *name, void *method);
     void *(*resolve_icall)(const char *name);
     void (*gc_wbarrier_set_field)(Il2CppObject *, void **, void *); // optional
+    const Il2CppType *(*class_get_type)(Il2CppClass *);
+    Il2CppObject *(*type_get_object)(const Il2CppType *); // System.Type for a class
+    bool (*class_is_assignable_from)(Il2CppClass *klass, Il2CppClass *oklass);
+    const MethodInfo *(*class_get_methods)(Il2CppClass *, void **iter);
+    uint32_t (*gchandle_new)(Il2CppObject *, bool pinned);
+    Il2CppObject *(*gchandle_get_target)(uint32_t);
+    void (*gchandle_free)(uint32_t);
 } Il2CppApi;
 
 typedef struct Il2CppModule {
@@ -70,6 +78,15 @@ Il2CppClass *bridge_find_class(const char *assembly, const char *ns, const char 
 const MethodInfo *bridge_find_method(const char *assembly, const char *ns, const char *klass,
                                      const char *method, int argc);
 // Convenience: native address of a method, or 0.
+// The method of `klass` whose code is at dump address `rva` (module base + rva). Use it when a
+// name + argument count lookup is ambiguous (overloads, generic versions). NULL if none.
+const MethodInfo *bridge_find_method_rva(const char *assembly, const char *ns, const char *klass, uint32_t rva);
+
+// System.Type object for a class (for Unity's FindObjectsOfType(Type) and friends).
+Il2CppObject *bridge_type_object(Il2CppClass *klass);
+
+static inline Il2CppClass *bridge_object_class(void *obj) { return obj ? *(Il2CppClass **)obj : NULL; }
+
 uintptr_t bridge_method_addr(const char *assembly, const char *ns, const char *klass,
                              const char *method, int argc);
 static inline uintptr_t bridge_rva(uintptr_t addr) { return addr ? addr - il2cpp_module.base : 0; }

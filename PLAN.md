@@ -19,7 +19,7 @@ The main user is the CustomMaps mod (`../CustomMaps/`). Agents working on it sho
 | Build environment | ✅ Docker Desktop 28.5 (Hyper-V backend). ✅ Build image `ps4-goldhen-build` (`docker/Dockerfile`, wrapper `docker/build.sh`) builds GoldHEN's plugin template |
 | Console access | ✅ `ps4` MCP: FTP, klog, screenshots, app launch/quit, virtual pad (attach first, see "Test loop") all used successfully |
 | IL2CPP dump | ✅ Done (step 3): PS4 dump + PC decompile, built-in FPFC confirmed present |
-| Plugin code | ✅ Step 5: built-in FPFC on, and the game starts **without a PSVR** straight to the main menu (no button presses). ✅ Steps 6–9: no pause without a headset, DS4 / NetPad drives FPFC from the menu into a level, and `fpfc.ini` (`enabled` on / off / auto). ⬜ Step 10 next |
+| Plugin code | ✅ Step 5: built-in FPFC on, and the game starts **without a PSVR** straight to the main menu (no button presses). ✅ Steps 6–9: no pause without a headset, DS4 / NetPad drives FPFC from the menu into a level, and `fpfc.ini` (`enabled` on / off / auto). ✅ Step 11: command socket lists and clicks the UI. ⬜ Step 10 next |
 
 ## Environment
 
@@ -141,7 +141,7 @@ Lessons from step 4 (2026-12-16):
 - **Crash triage:** klog's crash block gives `rip` and a backtrace. Subtract the module base (`0x806c0000` for `Il2CppUserAssemblies.prx`) and look the offset up in `redux/cs/il2cpp.cs` (`// 0xSTART-0xEND` ranges). Addresses around `0x01000000` are `eboot.bin` (Unity player).
 - **No PSVR → "Connect PlayStation VR" dialog (before step 5's bypass).** The game opens it repeatedly (the player imports `libSceHmdSetupDialog`), and Cancel just reopens it. The game process and the plugin still run behind it, so steps 4–5 can be tested headset-less. Anything that needs the menu needs the PSVR connected, or a native bypass (see risk 3). Since step 5 the plugin removes the dialog and the PSVR stays off; the capture card then gets the PS4 picture full-frame.
 
-Step 7 must check that the game's `scePadReadState` sees NetPad input. If it does, the whole FPFC flow is scriptable. A command socket in the plugin (`start-level <id> <difficulty>`, etc.) then becomes optional.
+NetPad input reaches the game (step 7), so the FPFC flow is scriptable with the virtual pad. The command socket (step 11, port 9888) is quicker and exact: `ui` lists the clickable elements and `click <id|text>` clicks one, e.g. `node tools/fpfccmd.js 172.23.54.11 "click solo"`.
 
 ## Steps
 
@@ -218,9 +218,21 @@ Step 7 must check that the game's `scePadReadState` sees NetPad input. If it doe
    - **`auto`** (Siggi's design): the plugin leaves the "Connect PlayStation VR" dialog alone. `SetupHmdDeviceAsync` reopens it on `UserCanceled` unless `PSVRDeviceManager._debugSkipHmdRequirement` (0x4A) is set. The plugin hooks the managed `HmdSetupDialog.FireHmdSetupDialogCompleted` (Unity calls it with the result), and on `UserCanceled` sets that flag (the manager comes from the `Tick` hook) and turns FPFC on before the game's handler runs. The second `GetCommandLineArgs` call comes after the dialog, so "fpfc" still gets appended and the health warning is skipped. All the FPFC and input hooks are installed at launch either way, and do nothing until FPFC is on.
    - Verified with the PSVR off: `on` → menu with no input; `auto` → real dialog, Circle, menu in FPFC; `off` → no hooks, and the dialog reopens after Circle (stock behaviour). **Not yet verified:** `auto` with the PSVR connected (expected: no dialog, normal VR).
 10. **In level:** FPFC camera in gameplay. Check that the pause menu, level end and results all still work.
-11. **Extras:** the command socket, optional (see "Test loop").
-   - ~~Crosshair~~: not needed. FPFC already draws a small dot at the screen centre where the pointer is, the same as on PC (Siggi, 2026-12-16). It's too small to see in 640 px screenshots; agents can aim by knowing the pointer is the screen centre.
+11. ✅ **Command socket: list and click the UI.** Done 2026-12-16. TCP port **9888** on the PS4, one command per line, one-line JSON reply (`src/cmd.c`, `src/ui.c`; client `tools/fpfccmd.js`):
 
+   | Command | Does |
+   |---|---|
+   | `ui` | Lists the visible clickable elements: id, label (TextMeshPro text below it, rich-text tags removed), GameObject name, component type(s), path (3 parents), interactable, CanvasGroup alpha, on-screen flag, screen position (1920×1080, top-left origin), layer, and `on` for toggles. Ids stay valid until the next `ui`. |
+   | `click <id>` | Aims the FPFC camera at that element (the pointer is the screen centre), lets the pointer hover it, then holds the left mouse button for 3 frames through the `GetMouseButton` icall: the same path as R2 or a mouse. Replies with the element afterwards (toggles show their new state). |
+   | `click <text>` | Lists afresh and clicks the first interactable element whose label or name matches: exact first, then substring, case-insensitive. A number is always an id. |
+   | `ping` | |
+
+   - **Clickable** = what the EventSystem would click: a MonoBehaviour implementing `IPointerClickHandler`, or `IPointerDownHandler` on a `Selectable` / `HMUI.Interactable` (sliders, scrollbars). A bare `Selectable` is skipped. Several handlers on one GameObject are one entry.
+   - **Visible** (Siggi: no raycasts): active and enabled in the hierarchy, its `Canvas` enabled, the combined alpha of the enabled `CanvasGroup`s above it over 0, and its centre not clipped by an enabled `RectMask2D` / `Mask` above it. Clipping matters: the level-pack grid and scrolled lists hide off-view rows that way (without it, ~30 hidden pack cells were listed). Elements can still be off screen (`on_screen: false`) or behind another panel.
+   - **HMUI canvases are curved.** `CurvedCanvasSettings` (on the canvas or its root canvas, radius at 0xA4) bends the flat canvas onto a cylinder, `(sin(x/R)·R, y, cos(x/R)·R − R)` in canvas space, and `VRGraphicRaycaster` hits the curve. The first version aimed at the flat position: right near a panel's middle, wrong at the sides, so `click no fail` toggled **1 Life** instead (saved in the player's settings; turned off again). Positions and aiming use the curved point; clipping uses the flat one.
+   - **Runs from `PSVRDeviceManager.Tick`**, on the main thread, every frame in every scene. `MouseLook.LookRotation` (the FPFC look control) runs only in menus, so in gameplay `ui` lists with `Camera.main` and `click` returns an error. Mid-level the only element is the HUD song-progress slider.
+   - Verified: main menu (7 elements), `click solo` → Solo screen (38), `click breezer` (pointer lands on screen centre), `click play` → level; results screen (Restart, Continue); `click no fail` / `click 1 life` toggle the right modifier.
+   - Pack cells (`AnnotatedBeatmapLevelCollectionCell`) and icon buttons have no text, so their label is empty; tell them apart by path, position or order.
 ## Repo layout
 
 ```
@@ -230,7 +242,7 @@ FPFCMode/
   docker/           Dockerfile (+ build.ps1 / build.sh wrappers)
   fpfc.ini          sample settings (deploy to /data/beatsaber/fpfc.ini)
   src/  include/    plugin sources
-  tools/            only what the ps4 MCP doesn't cover
+  tools/            only what the ps4 MCP doesn't cover (fpfccmd.js: command socket client)
   docs/             hooked methods and findings, per game version
 ../Shared/il2cpp-bridge/   shared with CustomMaps
 ```

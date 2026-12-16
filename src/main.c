@@ -10,6 +10,7 @@
 #include <orbis/libkernel.h>
 
 #include "bridge/il2cpp_bridge.h"
+#include "cmd.h"
 #include "config.h"
 #include "fpfc.h"
 #include "input.h"
@@ -47,6 +48,8 @@ static void *attr_entry main_thread(void *arg)
     if (!bridge_wait_ready(120 * 1000))
         goto out;
     int failed = g_hooks_failed;
+    if (g_config.enabled != FPFC_MODE_OFF)
+        cmd_start();
 
     uintptr_t addr = bridge_method_addr("Main", "", "FirstPersonFlyingControllerEnableHandler",
                                         "InstallDependencies", 1);

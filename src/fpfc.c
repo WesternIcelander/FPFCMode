@@ -23,7 +23,9 @@
 #include <string.h>
 
 #include "bridge/hook.h"
+#include "cmd.h"
 #include "config.h"
+#include "input.h"
 #include "bridge/il2cpp_bridge.h"
 #include "log.h"
 
@@ -219,6 +221,11 @@ static void hook_Tick(void *self, const MethodInfo *mi)
 {
     g_psvr_device_manager = self;
     orig_Tick(self, mi);
+    if (g_active) {
+        UiFrame frame;
+        input_look_frame(&frame);
+        cmd_frame(&frame); // command socket: main thread, every frame in every scene
+    }
     if (g_dialog_cancel_pending && g_fire_dialog) {
         g_dialog_cancel_pending = 0;
         LOG("firing HmdSetupDialog completed (Finished, UserCanceled)");

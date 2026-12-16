@@ -88,6 +88,13 @@ int bridge_resolve_api(void)
     RESOLVE(class_get_name, "il2cpp_class_get_name");
     RESOLVE(add_internal_call, "il2cpp_add_internal_call");
     RESOLVE(resolve_icall, "il2cpp_resolve_icall");
+    RESOLVE(class_get_type, "il2cpp_class_get_type");
+    RESOLVE(type_get_object, "il2cpp_type_get_object");
+    RESOLVE(class_is_assignable_from, "il2cpp_class_is_assignable_from");
+    RESOLVE(class_get_methods, "il2cpp_class_get_methods");
+    RESOLVE(gchandle_new, "il2cpp_gchandle_new");
+    RESOLVE(gchandle_get_target, "il2cpp_gchandle_get_target");
+    RESOLVE(gchandle_free, "il2cpp_gchandle_free");
     if (sceKernelDlsym(il2cpp_module.handle, "il2cpp_gc_wbarrier_set_field", (void **)&il2cpp.gc_wbarrier_set_field) != 0)
         il2cpp.gc_wbarrier_set_field = NULL;
     LOG("il2cpp API resolved, %d failed (il2cpp_domain_get=%p)", failed, (void *)il2cpp.domain_get);
@@ -223,6 +230,25 @@ const MethodInfo *bridge_find_method(const char *assembly, const char *ns, const
     if (!m)
         LOG("method not found: %s.%s::%s/%d", ns ? ns : "", klass, method, argc);
     return m;
+}
+
+const MethodInfo *bridge_find_method_rva(const char *assembly, const char *ns, const char *klass, uint32_t rva)
+{
+    Il2CppClass *c = bridge_find_class(assembly, ns, klass);
+    if (!c)
+        return NULL;
+    void *iter = NULL;
+    const MethodInfo *m;
+    while ((m = il2cpp.class_get_methods(c, &iter)) != NULL)
+        if ((uintptr_t)m->methodPointer == il2cpp_module.base + rva)
+            return m;
+    LOG("method not found: %s.%s at rva 0x%x", ns ? ns : "", klass, rva);
+    return NULL;
+}
+
+Il2CppObject *bridge_type_object(Il2CppClass *klass)
+{
+    return klass ? il2cpp.type_get_object(il2cpp.class_get_type(klass)) : NULL;
 }
 
 uintptr_t bridge_method_addr(const char *assembly, const char *ns, const char *klass,
