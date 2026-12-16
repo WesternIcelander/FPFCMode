@@ -19,7 +19,7 @@ The main user is the CustomMaps mod (`../CustomMaps/`). Agents working on it sho
 | Build environment | ✅ Docker Desktop 28.5 (Hyper-V backend). ✅ Build image `ps4-goldhen-build` (`docker/Dockerfile`, wrapper `docker/build.sh`) builds GoldHEN's plugin template |
 | Console access | ✅ `ps4` MCP: FTP, klog, screenshots, app launch/quit, virtual pad (attach first, see "Test loop") all used successfully |
 | IL2CPP dump | ✅ Done (step 3): PS4 dump + PC decompile, built-in FPFC confirmed present |
-| Plugin code | ✅ Step 5: built-in FPFC on, and the game starts **without a PSVR** straight to the main menu (no button presses). ✅ Step 7: DS4 / NetPad drives FPFC (move, look, click, scroll). ⬜ Step 6 next |
+| Plugin code | ✅ Step 5: built-in FPFC on, and the game starts **without a PSVR** straight to the main menu (no button presses). ✅ Steps 6–8: no pause without a headset, and DS4 / NetPad drives FPFC (move, look, click, scroll) from the menu into a level. ⬜ Step 9 next |
 
 ## Environment
 
@@ -196,7 +196,7 @@ Step 7 must check that the game's `scePadReadState` sees NetPad input. If it doe
    - **IL2CPP inlines engine calls.** A C# call to a `[FreeFunction]`/extern engine method can compile to `il2cpp_resolve_icall("Class::Method(args)")` + `call rax` inside the caller, skipping the managed wrapper. Hook those with `il2cpp_add_internal_call` (overwrites the entry), not by hooking the wrapper. Find the name: the `lea rdi, [rip+X]` before the resolve call points at the string in the PRX (file offset = address + 0x4000).
    - **Re-apply FPFC's camera settings after the 2D switch.** While XR was on, Unity kept the camera stereo (`stereoTargetEye` Both, headset FOV 100.1°) even though FPFC's `OnEnable` had asked for mono at `_cameraFov` (70°). The plugin now sets `stereoTargetEye = None`, `fieldOfView = _cameraFov` and calls `ResetAspect()` after the switch. The camera then renders the full 1920×1080 `Screen`.
    - **The black border around the TV picture is added after the game.** The GoldHEN stats overlay, drawn on the game's frame, is shrunk inside the border too, so the finished frame is scaled down by the PS4 system or the PSVR processor unit (the capture card sits after the processor unit). Not fixable in the plugin; screenshots just have a border.
-6. **Presence:** hook the `PSVRHelper` focus/mounted getters and suppress the focus-captured/unmounted events while FPFC is on. No pause with the headset on the desk, and a level doesn't start paused.
+6. ✅ **Presence.** Done 2026-12-16, no code needed. With the PSVR powered off, a level (Legend, Expert) started unpaused and played on its own: it failed by itself about 5 s in and showed the "Level Failed" results with Restart / Continue. Nothing paused for lack of a headset or focus. (Planned fix, if it's ever needed with a PSVR connected: hook the `PSVRHelper` focus/mounted getters, `_hasInputFocus` 0x70, `_hasVrFocus` 0x71, `_isMounted` 0x72.)
 7. ✅ **Input.** Done 2026-12-16. `src/input.c` reads the first pad of the initial user (`scePadGetHandle` + `scePadReadState`, once per frame from `MouseLook.LookRotation`). Mapping, verified on the console with NetPad (virtual pad):
 
    | DS4 | Does | How |
@@ -211,7 +211,7 @@ Step 7 must check that the game's `scePadReadState` sees NetPad input. If it doe
    - **Scroll lists scroll from `GetAnyJoystickMaxAxis`, not the thumbstick.** `HMUI.ScrollView` polls `IVRPlatformHelper.GetAnyJoystickMaxAxis()` while the pointer hovers it; `PSVRHelper`'s returns zero. `VRController.thumbstick` / `GetThumbstickValue` is called every frame but only feeds `VRInputModule`'s `scrollDelta`, which the lists ignore. `PSVRHelper` is the only `IVRPlatformHelper` called on PS4.
    - A USB mouse works with no plugin help (reported by Siggi): Unity's `Mouse.current` sees the PS4 mouse. **Not done:** the mouse wheel still doesn't scroll. Legacy `Input.mouseScrollDelta` could feed the same `GetAnyJoystickMaxAxis` hook (untested).
    - **NetPad input reaches the plugin** once it is the only controller on the profile. After a failed attach and a `pad_stop`/`pad_start`, the profile showed two controllers and the plugin read the dead one (sticks stuck at 128). A console restart cleared it. The plugin only reads pad 0 of the initial user; it doesn't pick between several controllers.
-8. **Menu pointer + click:** Solo → level pack → level → Play, using only the mouse or DS4, and also driven by an agent with the virtual pad.
+8. ✅ **Menu pointer + click.** Done 2026-12-16. An agent with the virtual pad went Solo → song (D-pad scroll, R2) → Play, aiming with the right stick: the pointer is the centre of the screen. Aiming from screenshots: at 640 px wide, the focal length is about 259 px, so a target `dx` px off centre is `atan(dx/259)` away, and full stick turns 120°/s.
 9. **Toggle + config:** L3+R3 toggle (flips `flyingControllerEnabled`), and `fpfc.ini` with `enabled_on_start`, `look_sensitivity`, `move_speed`, `invert_y`.
 10. **In level:** FPFC camera in gameplay. Check that the pause menu, level end and results all still work.
 11. **Extras:** crosshair, and optionally the command socket (see "Test loop").
