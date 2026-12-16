@@ -86,6 +86,8 @@ int bridge_resolve_api(void)
     RESOLVE(string_chars, "il2cpp_string_chars");
     RESOLVE(string_length, "il2cpp_string_length");
     RESOLVE(class_get_name, "il2cpp_class_get_name");
+    RESOLVE(add_internal_call, "il2cpp_add_internal_call");
+    RESOLVE(resolve_icall, "il2cpp_resolve_icall");
     if (sceKernelDlsym(il2cpp_module.handle, "il2cpp_gc_wbarrier_set_field", (void **)&il2cpp.gc_wbarrier_set_field) != 0)
         il2cpp.gc_wbarrier_set_field = NULL;
     LOG("il2cpp API resolved, %d failed (il2cpp_domain_get=%p)", failed, (void *)il2cpp.domain_get);

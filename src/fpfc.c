@@ -5,6 +5,9 @@
 //    and makes PSVRDeviceManager skip its headset requirement (_debugSkipHmdRequirement).
 // 2. FirstPersonFlyingControllerEnableHandler.InstallDependencies is wrapped as a fallback: if the
 //    option somehow didn't enable FPFC, it is forced on after the original runs.
+// 4. The system "Connect PlayStation VR" dialog never opens: its engine icall is replaced and the
+//    game is told the player pressed Cancel. With "fpfc" set, PSVRDeviceManager then carries on
+//    without a headset (see "The \"Connect PlayStation VR\" dialog" below).
 // 3. FirstPersonFlyingController.OnEnable is wrapped: once FPFC is on, the PSVR loader is told
 //    DisableVRAndEnable2DReprojection(). FPFC fixes the camera but XR keeps running, so PSVR's
 //    reprojection warped every other output frame by the headset motion (visible on the TV).
@@ -162,6 +165,39 @@ static void hook_OnEnable(void *self, const MethodInfo *mi)
     reapply_camera(self);
 }
 
+static uintptr_t method_ptr(const MethodInfo *m) { return m ? (uintptr_t)m->methodPointer : 0; }
+
+// The "Connect PlayStation VR" dialog. PSVRDeviceManager.ShowSetupDialog subscribes to
+// HmdSetupDialog.onHmdSetupDialogCompleted and calls the engine icall OpenAsyncNative directly
+// (inlined; the managed OpenAsync/Open wrappers are never called). Unity later reports the result
+// through the managed HmdSetupDialog.FireHmdSetupDialogCompleted. So: replace the icall with one
+// that opens nothing, and on the next PSVRDeviceManager.Tick fire (Finished, UserCanceled), as if
+// the player had pressed Cancel. With "fpfc" set the game then carries on without a headset.
+#define HMD_DIALOG_ICALL "UnityEngine.PS4.VR.HmdSetupDialog::OpenAsyncNative(System.Int32,System.Boolean)"
+#define DIALOG_STATUS_FINISHED 3
+#define DIALOG_RESULT_USER_CANCELED 1
+typedef void (*FireDialog_fn)(int status, int result, const MethodInfo *);
+static const MethodInfo *g_fire_dialog; // HmdSetupDialog.FireHmdSetupDialogCompleted (private static)
+static volatile int g_dialog_cancel_pending;
+static OnEnable_fn orig_Tick;
+
+static int fake_OpenAsyncNative(int user_id, bool disable_handover_screen)
+{
+    LOG("HmdSetupDialog.OpenAsyncNative(user 0x%x): not opening the system dialog, will report UserCanceled", user_id);
+    g_dialog_cancel_pending = 1;
+    return 0; // SCE_OK
+}
+
+static void hook_Tick(void *self, const MethodInfo *mi)
+{
+    orig_Tick(self, mi);
+    if (g_dialog_cancel_pending && g_fire_dialog) {
+        g_dialog_cancel_pending = 0;
+        LOG("firing HmdSetupDialog completed (Finished, UserCanceled)");
+        ((FireDialog_fn)g_fire_dialog->methodPointer)(DIALOG_STATUS_FINISHED, DIALOG_RESULT_USER_CANCELED, g_fire_dialog);
+    }
+}
+
 static bool hook_EnableVR(void *self, const MethodInfo *mi)
 {
     bool r = orig_EnableVR(self, mi);
@@ -169,7 +205,6 @@ static bool hook_EnableVR(void *self, const MethodInfo *mi)
     return r;
 }
 
-static uintptr_t method_ptr(const MethodInfo *m) { return m ? (uintptr_t)m->methodPointer : 0; }
 
 int fpfc_install_hooks(void)
 {
@@ -211,6 +246,23 @@ int fpfc_install_hooks(void)
                                                      "EnableVRAndDisable2DReprojection", 0);
     if (!hook_install("PSVRLoader.EnableVR", method_ptr(enable_vr), (void *)hook_EnableVR, (void **)&orig_EnableVR))
         failed++;
+
+    g_fire_dialog = bridge_find_method("UnityEngine.PS4VRModule", "UnityEngine.PS4.VR", "HmdSetupDialog",
+                                       "FireHmdSetupDialogCompleted", 2);
+    const MethodInfo *tick = bridge_find_method("HMLib", "", "PSVRDeviceManager", "Tick", 0);
+    if (!g_fire_dialog || !hook_install("PSVRDeviceManager.Tick", method_ptr(tick), (void *)hook_Tick, (void **)&orig_Tick)) {
+        failed++;
+    } else if (!il2cpp.add_internal_call || !il2cpp.resolve_icall) {
+        LOG("il2cpp_add_internal_call missing, the PSVR setup dialog will still open");
+        failed++;
+    } else {
+        void *before = il2cpp.resolve_icall(HMD_DIALOG_ICALL);
+        il2cpp.add_internal_call(HMD_DIALOG_ICALL, (void *)fake_OpenAsyncNative);
+        void *after = il2cpp.resolve_icall(HMD_DIALOG_ICALL);
+        LOG("icall %s: %p -> %p", HMD_DIALOG_ICALL, before, after);
+        if (after != (void *)fake_OpenAsyncNative)
+            failed++;
+    }
 
     LOG("FPFC hooks installed, %d failed", failed);
     return failed;
