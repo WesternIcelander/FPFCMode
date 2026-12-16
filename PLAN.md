@@ -19,7 +19,7 @@ The main user is the CustomMaps mod (`../CustomMaps/`). Agents working on it sho
 | Build environment | ✅ Docker Desktop 28.5 (Hyper-V backend). ✅ Build image `ps4-goldhen-build` (`docker/Dockerfile`, wrapper `docker/build.sh`) builds GoldHEN's plugin template |
 | Console access | ✅ `ps4` MCP: FTP, klog, screenshots, app launch/quit, virtual pad (attach first, see "Test loop") all used successfully |
 | IL2CPP dump | ✅ Done (step 3): PS4 dump + PC decompile, built-in FPFC confirmed present |
-| Plugin code | ✅ Step 5: built-in FPFC on, and the game starts **without a PSVR** straight to the main menu (no button presses). ✅ Steps 6–9: no pause without a headset, DS4 / NetPad drives FPFC from the menu into a level, and `fpfc.ini` (`enabled` on / off / auto). ✅ Step 10: pause / restart / menu / level end in a level. ✅ Step 11: command socket lists and clicks the UI. All steps done; open: `auto` with the PSVR connected |
+| Plugin code | ✅ Step 5: built-in FPFC on, and the game starts **without a PSVR** straight to the main menu (no button presses). ✅ Steps 6–9: no pause without a headset, DS4 / NetPad drives FPFC from the menu into a level, and `fpfc.ini` (`enabled` on / off / auto). ✅ Step 10: pause / restart / menu / level end in a level. ✅ Step 11: command socket lists and clicks the UI. All steps done, and `auto` verified with and without the PSVR |
 
 ## Environment
 
@@ -220,7 +220,7 @@ NetPad input reaches the game (step 7), so the FPFC flow is scriptable with the 
 9. ✅ **Config.** Done 2026-12-16. `src/config.c` reads `/data/beatsaber/fpfc.ini` at plugin load (sample: `fpfc.ini` in the repo): `enabled` (on / off / auto, default auto), `look_speed` (120°/s), `move_speed` (multiplier on `_moveSensitivity`, which is 3.0), `invert_y`. Unknown keys and bad values are logged and ignored. **The test console has `enabled = on`** so agents launch straight to the menu.
    - **No in-game toggle (dropped, Siggi's call).** The PC game has none either: `FirstPersonFlyingControllerEnableHandler` declares `kKeyToToggleFPFC = F11` but never reads it, and sets FPFC once from the `fpfc` option. Without a headset, turning FPFC off would leave no usable view.
    - **`auto`** (Siggi's design): the plugin leaves the "Connect PlayStation VR" dialog alone. `SetupHmdDeviceAsync` reopens it on `UserCanceled` unless `PSVRDeviceManager._debugSkipHmdRequirement` (0x4A) is set. The plugin hooks the managed `HmdSetupDialog.FireHmdSetupDialogCompleted` (Unity calls it with the result), and on `UserCanceled` sets that flag (the manager comes from the `Tick` hook) and turns FPFC on before the game's handler runs. The second `GetCommandLineArgs` call comes after the dialog, so "fpfc" still gets appended and the health warning is skipped. All the FPFC and input hooks are installed at launch either way, and do nothing until FPFC is on.
-   - Verified with the PSVR off: `on` → menu with no input; `auto` → real dialog, Circle, menu in FPFC; `off` → no hooks, and the dialog reopens after Circle (stock behaviour). **Not yet verified:** `auto` with the PSVR connected (expected: no dialog, normal VR).
+   - Verified with the PSVR off: `on` → menu with no input; `auto` → real dialog, Circle, menu in FPFC; `off` → no hooks, and the dialog reopens after Circle (stock behaviour). `auto` with the PSVR connected and on (verified 2026-12-16): no "Connect PlayStation VR" dialog, the system VR health warning, `HmdSetupDialog completed: status 3, result 0`, FPFC stays off (`flyingControllerEnabled=0`, no "fpfc" argument) and the game runs in normal VR with the controller laser pointer.
 10. ✅ **In level.** Done 2026-12-16, all driven by the virtual pad and the command socket with the PSVR off: start a level, pause, continue, restart, back to the menu, play to the end (Level Cleared), results → Continue.
    - **No FPFC control in a level, as on PC.** `MouseLook.LookRotation` doesn't run there; the camera is `LocalPlayerGameCore/Origin/VRGameCore/MainCamera`. So the pad is now read and the command socket run from `PSVRDeviceManager.Tick` (every frame, every scene), not from `LookRotation`.
    - **The level camera was in front of the pause menu** (Siggi spotted it from the oversized resume circle). With no headset it sits at (−0.35, 1.35, 2.24); the pause menu is ~2 m ahead of the player's spot (z ≈ 1.95), so 0.3 m behind the camera. The plugin moves each new `MainCamera` once to the player's head (0, 1.7, 0), where the menu's FPFC camera starts; nothing resets it. Notes, HUD and the pause menu then look as they do for a VR player. Only a camera named `MainCamera` is moved, never `MenuMainCamera`.
@@ -259,20 +259,19 @@ FPFCMode/
 
 ## Risks and open questions
 
-1. **Dump tools vs the PS4 PRX.** They may need header patching or manual registration addresses. The runtime dumper is the fallback.
+1. ~~**Dump tools vs the PS4 PRX.**~~ Resolved: Il2CppInspectorRedux dumped the PRX (step 3). Earlier text: They may need header patching or manual registration addresses. The runtime dumper is the fallback.
 2. ~~**Native pose application.**~~ Not an issue: with the `fpfc` option the game's own FPFC drives the camera, and in levels nothing resets the camera. If the PSVR XR plugin sets the camera pose below the managed layer, managed hooks won't be enough. Then hook `PSVRXRSDKPlugin.prx` or the `sceVrTracker` / `sceHmd` pose reads (e.g. `sceVrTrackerGetResult`). That's more invasive, but it doesn't depend on the game's code.
 3. **PSVR connected but not worn** is the target setup. Without the PSVR attached, the game loops on the system "Connect PlayStation VR" dialog (confirmed in step 4). Bypassing that would mean hooking the native `sceHmd*` / `sceHmdSetupDialog*` imports in `eboot.bin` (GoldHEN can hook imports) to report a connected headset. It's doable, but there would be no tracking data behind it, and it's a separate piece of work. Resolved in step 5: the game must run without the PSVR, and it does (the `fpfc` option + replacing the setup-dialog icall; see step 5). No `sceHmd*` import hooks were needed.
-4. **Pad conflicts.** Seen once: Square is a native pause button, so it can't be restart (step 10). Otherwise the game only reads the pad through `PSVRHelper`. The game or system may already react to some buttons. Choose mappings that don't collide, and swallow input while FPFC is active.
+4. ~~**Pad conflicts.**~~ Resolved. Seen once: Square is a native pause button, so it can't be restart (step 10). Otherwise the game only reads the pad through `PSVRHelper`. The game or system may already react to some buttons. Choose mappings that don't collide, and swallow input while FPFC is active.
 5. ~~**NetPad visibility.**~~ Resolved: the plugin reads NetPad input (step 7). Earlier text: If the game doesn't see the virtual pad through `scePadReadState`, agent-driven testing needs the command socket instead.
-6. **Plugin load timing.** GoldHEN loads plugins early, so wait for the IL2CPP module and for `il2cpp_init` to finish.
-7. **GoldHEN 2.4b18.10** isn't a GitHub release. Any plugin built against the current 2.4-series SDK should load, but check that with the hello-world plugin.
+6. ~~**Plugin load timing.**~~ Resolved: the bridge hooks `il2cpp_init` and runs the plugin's setup when it returns (step 4). Earlier text: GoldHEN loads plugins early, so wait for the IL2CPP module and for `il2cpp_init` to finish.
+7. ~~**GoldHEN 2.4b18.10**~~ Resolved: the plugin loads on it (step 4). Earlier text: isn't a GitHub release. Any plugin built against the current 2.4-series SDK should load, but check that with the hello-world plugin.
 
-## Tools still to install (Windows side)
+## Tools (Windows side)
 
 | Need | Tool | Notes |
 |---|---|---|
 | IL2CPP dump | ✅ **Il2CppInspectorRedux 2026.2** in `../Tools/` | Cpp2IL pre21 is also there but failed on this PRX |
-| Disassembler | **Ghidra** + a PS4 loader (e.g. GhidraOrbis) | Java 25 is installed (Ghidra 11.x needs JDK 21+). For native XR paths and fallback addresses |
 | PC reference | ✅ **ilspycmd 11.3** in `../Tools/ilspycmd/` | Run with `DOTNET_ROLL_FORWARD=Major` |
 
 The OpenOrbis toolchain and the GoldHEN SDK live in the Docker image, so nothing else is needed on Windows. CustomMaps uses the same image and tools.
