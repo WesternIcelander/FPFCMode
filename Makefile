@@ -4,22 +4,28 @@
 TARGET_NAME := fpfc
 VERSION     := 0x00000001
 
+# Shared code (IL2CPP bridge, detour), a sibling repo: PS4/Shared. See its README.md.
+SHARED      ?= ../Shared
+
 TOOLCHAIN   := $(OO_PS4_TOOLCHAIN)
 GH_SDK      := $(GOLDHEN_SDK)
 INTDIR      := build
 BINDIR      := bin
 
-SRCDIRS     := src src/bridge
-CFILES      := $(foreach d,$(SRCDIRS),$(wildcard $(d)/*.c))
-OBJS        := $(patsubst %.c,$(INTDIR)/%.o,$(CFILES))
+
+CFILES      := $(wildcard src/*.c)
+SHARED_C    := $(wildcard $(SHARED)/bridge/*.c)
+OBJS        := $(patsubst %.c,$(INTDIR)/%.o,$(CFILES)) \
+               $(patsubst $(SHARED)/%.c,$(INTDIR)/shared/%.o,$(SHARED_C))
 DEPS        := $(OBJS:.o=.d)
 
 GIT_REV     := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)$(shell git diff --quiet 2>/dev/null || echo -dirty)
+GIT_REV     := $(GIT_REV)+shared-$(shell git -C $(SHARED) rev-parse --short HEAD 2>/dev/null || echo unknown)$(shell git -C $(SHARED) diff --quiet 2>/dev/null || echo -dirty)
 
 DEBUG ?= 0
 CFLAGS := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -c -O2 -Wall -Wextra -Wno-unused-parameter \
           -fcolor-diagnostics -MMD -MP \
-          -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include -I$(GH_SDK)/include -Isrc \
+          -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include -I$(GH_SDK)/include -Isrc -I$(SHARED) \
           -DFPFC_DEBUG=$(DEBUG) -DFPFC_VERSION=$(VERSION) -DFPFC_GIT_REV=\"$(GIT_REV)\"
 LIBS    := -lSceLibcInternal -lGoldHEN_Hook -lkernel -lSceSysmodule -lScePad -lSceUserService -lSceNet -lm
 LDFLAGS := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x -e _init --eh-frame-hdr \
@@ -30,12 +36,20 @@ LDFLAGS := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x -e _init --eh-frame-h
 
 all: $(BINDIR)/$(TARGET_NAME).prx
 
+ifeq ($(SHARED_C),)
+$(error $(SHARED)/bridge not found: clone the Shared repo next to this one, or set SHARED=)
+endif
+
 $(BINDIR)/$(TARGET_NAME).prx: $(OBJS) | $(BINDIR)
 	ld.lld $(GH_SDK)/build/crtprx.o $(OBJS) -o $(INTDIR)/$(TARGET_NAME).elf $(LDFLAGS)
 	$(TOOLCHAIN)/bin/linux/create-fself -in=$(INTDIR)/$(TARGET_NAME).elf -out=$(INTDIR)/$(TARGET_NAME).oelf \
 	    --lib=$@ --paid 0x3800000000000011
 
 $(INTDIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	clang $(CFLAGS) -o $@ $<
+
+$(INTDIR)/shared/%.o: $(SHARED)/%.c
 	@mkdir -p $(dir $@)
 	clang $(CFLAGS) -o $@ $<
 
