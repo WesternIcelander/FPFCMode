@@ -9,6 +9,11 @@
 //   L1 / R1       down / up      (GetKey LeftControl / Space)
 //   right stick   look           (added to MouseLook's target rotations before the original)
 //   R2            click/trigger  (GetMouseButton(0); VRController.triggerValue in mouse mode)
+//   Options       pause/continue (PSVRHelper.GetMenuButton / GetMenuButtonDown; on PS4 only the
+//                                 Move controllers' button pauses, so FPFC couldn't pause at all)
+//   Circle        restart        (paused: icall Input::GetKeyDownInt R, PauseMenuManager's PC key)
+//   Triangle      menu           (paused: GetKeyDownInt M)
+//   (Square and Cross pause and continue natively: PSVRHelper reads them as the menu button)
 //   D-pad up/down scroll         (PSVRHelper.GetAnyJoystickMaxAxis: HMUI.ScrollView scrolls from it
 //                                 while hovered; the PS4 helper returns zero. Not the thumbstick:
 //                                 that only feeds VRInputModule's scrollDelta, which lists ignore)
@@ -21,7 +26,7 @@
 // PSVR setup dialog), so they are replaced at the icall level with il2cpp_add_internal_call,
 // not hooked as managed methods. The replacements call Unity's original first.
 //
-// The pad is read once per frame (in the LookRotation hook) with scePadReadState, which doesn't
+// The pad is read once per frame (input_tick, from the PSVRDeviceManager.Tick hook, every scene) with scePadReadState, which doesn't
 // consume anything from the game's own pad reads. LookRotation only runs while FPFC is on, so in
 // VR (fpfc.ini enabled = auto with a headset) the pad is never read and every mapping is inert.
 // Look speed and invert-Y come from fpfc.ini.
@@ -49,6 +54,9 @@
 
 // KeyCode values (UnityEngine.KeyCode)
 #define KEY_SPACE 32
+#define KEY_C 99
+#define KEY_M 109
+#define KEY_R 114
 #define KEY_A 97
 #define KEY_D 100
 #define KEY_S 115
@@ -71,6 +79,15 @@ static LookRotation_fn orig_LookRotation;
 static IcallIntBool_fn orig_GetKeyInt;      // icall UnityEngine.Input::GetKeyInt(UnityEngine.KeyCode)
 static IcallIntBool_fn orig_GetMouseButton; // icall UnityEngine.Input::GetMouseButton(System.Int32)
 static GetAxis_fn orig_GetAnyJoystickMaxAxis;
+typedef bool (*GetBoolM_fn)(void *self, const MethodInfo *);
+static GetBoolM_fn orig_GetMenuButton, orig_GetMenuButtonDown;
+static IcallIntBool_fn orig_GetKeyDownInt; // icall UnityEngine.Input::GetKeyDownInt(UnityEngine.KeyCode)
+
+// Injected by the command socket (input_inject_*), applied for one frame by input_tick.
+static volatile int g_pending_key, g_pending_menu;
+static int g_frame_key;         // KeyCode "pressed down" this frame, or 0
+static bool g_frame_menu_down;  // menu button pressed down this frame
+static uint64_t g_menu_hold_us; // menu button held until (for the delayed pause trigger)
 typedef void (*GetScrollDelta_fn)(Vec2 *out);
 static GetScrollDelta_fn icall_mouseScrollDelta; // UnityEngine.Input::get_mouseScrollDelta_Injected
 #define MOUSE_SCROLL_SENSITIVITY 0.1f
@@ -81,6 +98,7 @@ static struct {
     uint64_t last_frame_us;
     bool valid;
     uint32_t buttons;
+    uint32_t prev_buttons; // last frame's, for button-down edges
     float lx, ly, rx, ry; // -1..1, y positive = stick pushed down
     uint8_t r2;
 } g_pad = {.handle = -1};
@@ -124,6 +142,7 @@ static void pad_poll(void)
         return;
     }
     g_pad.valid = true;
+    g_pad.prev_buttons = g_pad.buttons;
     g_pad.buttons = d.buttons;
     g_pad.lx = stick_axis(d.leftStick.x);
     g_pad.ly = stick_axis(d.leftStick.y);
@@ -160,7 +179,6 @@ static Quat quat_mul(Quat a, Quat b)
 
 static void hook_LookRotation(void *self, void *character, void *camera, const MethodInfo *mi)
 {
-    pad_poll();
     // For the command socket (run from PSVRDeviceManager.Tick, every frame in every scene).
     g_look.mouselook = self;
     g_look.character = character;
@@ -250,6 +268,69 @@ static Vec2 hook_GetAnyJoystickMaxAxis(void *self, const MethodInfo *mi)
     return add_mouse_scroll(add_dpad_scroll(v));
 }
 
+void input_tick(void)
+{
+    pad_poll();
+    g_frame_key = __atomic_exchange_n(&g_pending_key, 0, __ATOMIC_ACQ_REL);
+    g_frame_menu_down = __atomic_exchange_n(&g_pending_menu, 0, __ATOMIC_ACQ_REL) != 0;
+    if (g_frame_menu_down)
+        g_menu_hold_us = sceKernelGetProcessTime() + 1000000; // > the 0.75 s delayed trigger
+}
+
+void input_inject_key(int keycode) { __atomic_store_n(&g_pending_key, keycode, __ATOMIC_RELEASE); }
+void input_inject_menu(void) { __atomic_store_n(&g_pending_menu, 1, __ATOMIC_RELEASE); }
+
+static bool pad_pressed(uint32_t mask) // went down this frame
+{
+    return pad_button(mask) && !(g_pad.prev_buttons & mask);
+}
+
+static bool icall_GetKeyDownInt(int key)
+{
+    if (orig_GetKeyDownInt(key))
+        return true;
+    if (!fpfc_active())
+        return false;
+    if (g_frame_key && key == g_frame_key)
+        return true;
+    switch (key) {
+    case KEY_R: return pad_pressed(ORBIS_PAD_BUTTON_CIRCLE);
+    case KEY_M: return pad_pressed(ORBIS_PAD_BUTTON_TRIANGLE);
+    default: return false;
+    }
+}
+
+static bool menu_held(void)
+{
+    return g_menu_hold_us && sceKernelGetProcessTime() < g_menu_hold_us;
+}
+
+static bool hook_GetMenuButton(void *self, const MethodInfo *mi)
+{
+    bool r = orig_GetMenuButton(self, mi);
+    // Once: log which Input Manager buttons PS4 pauses with (Input.GetButton on two string
+    // literals, one per Move controller; static slots at dump 0x452BB78 / 0x452BB80, set up by
+    // the original's first call).
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        for (int i = 0; i < 2; i++) {
+            Il2CppString *name = *(Il2CppString **)(il2cpp_module.base + 0x452BB78 + 8 * i);
+            char buf[64];
+            LOG("input: PSVRHelper.GetMenuButton reads Input.GetButton(\"%s\")",
+                name ? bridge_string_ascii(name, buf, sizeof(buf)) : "(not initialised)");
+        }
+    }
+    return r || (fpfc_active() && (pad_button(ORBIS_PAD_BUTTON_OPTIONS) || menu_held()));
+}
+
+static bool hook_GetMenuButtonDown(void *self, const MethodInfo *mi)
+{
+    if (orig_GetMenuButtonDown(self, mi))
+        return true;
+    return fpfc_active() && (pad_pressed(ORBIS_PAD_BUTTON_OPTIONS) || g_frame_menu_down);
+}
+
 // Swap an engine icall for `replacement`, keeping Unity's implementation in *original.
 static bool replace_icall(const char *name, void *replacement, void **original)
 {
@@ -277,12 +358,22 @@ int input_install_hooks(void)
     if (!replace_icall("UnityEngine.Input::GetKeyInt(UnityEngine.KeyCode)", (void *)icall_GetKeyInt,
                        (void **)&orig_GetKeyInt))
         failed++;
+    if (!replace_icall("UnityEngine.Input::GetKeyDownInt(UnityEngine.KeyCode)", (void *)icall_GetKeyDownInt,
+                       (void **)&orig_GetKeyDownInt))
+        failed++;
     if (!replace_icall("UnityEngine.Input::GetMouseButton(System.Int32)", (void *)icall_GetMouseButton,
                        (void **)&orig_GetMouseButton))
         failed++;
     const MethodInfo *axis = bridge_find_method("HMLib", "", "PSVRHelper", "GetAnyJoystickMaxAxis", 0);
     if (!hook_install("PSVRHelper.GetAnyJoystickMaxAxis", mptr(axis), (void *)hook_GetAnyJoystickMaxAxis,
                       (void **)&orig_GetAnyJoystickMaxAxis))
+        failed++;
+    const MethodInfo *menu = bridge_find_method("HMLib", "", "PSVRHelper", "GetMenuButton", 0);
+    const MethodInfo *menu_down = bridge_find_method("HMLib", "", "PSVRHelper", "GetMenuButtonDown", 0);
+    if (!hook_install("PSVRHelper.GetMenuButton", mptr(menu), (void *)hook_GetMenuButton, (void **)&orig_GetMenuButton))
+        failed++;
+    if (!hook_install("PSVRHelper.GetMenuButtonDown", mptr(menu_down), (void *)hook_GetMenuButtonDown,
+                      (void **)&orig_GetMenuButtonDown))
         failed++;
     icall_mouseScrollDelta = (GetScrollDelta_fn)il2cpp.resolve_icall(
         "UnityEngine.Input::get_mouseScrollDelta_Injected(UnityEngine.Vector2&)");

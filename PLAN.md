@@ -19,7 +19,7 @@ The main user is the CustomMaps mod (`../CustomMaps/`). Agents working on it sho
 | Build environment | ✅ Docker Desktop 28.5 (Hyper-V backend). ✅ Build image `ps4-goldhen-build` (`docker/Dockerfile`, wrapper `docker/build.sh`) builds GoldHEN's plugin template |
 | Console access | ✅ `ps4` MCP: FTP, klog, screenshots, app launch/quit, virtual pad (attach first, see "Test loop") all used successfully |
 | IL2CPP dump | ✅ Done (step 3): PS4 dump + PC decompile, built-in FPFC confirmed present |
-| Plugin code | ✅ Step 5: built-in FPFC on, and the game starts **without a PSVR** straight to the main menu (no button presses). ✅ Steps 6–9: no pause without a headset, DS4 / NetPad drives FPFC from the menu into a level, and `fpfc.ini` (`enabled` on / off / auto). ✅ Step 11: command socket lists and clicks the UI. ⬜ Step 10 next |
+| Plugin code | ✅ Step 5: built-in FPFC on, and the game starts **without a PSVR** straight to the main menu (no button presses). ✅ Steps 6–9: no pause without a headset, DS4 / NetPad drives FPFC from the menu into a level, and `fpfc.ini` (`enabled` on / off / auto). ✅ Step 10: pause / restart / menu / level end in a level. ✅ Step 11: command socket lists and clicks the UI. All steps done; open: `auto` with the PSVR connected |
 
 ## Environment
 
@@ -206,6 +206,10 @@ NetPad input reaches the game (step 7), so the FPFC flow is scriptable with the 
    | Right stick | Look | Added to `MouseLook`'s target rotations (120°/s) before the original runs |
    | R2 | Click | icall `Input::GetMouseButton(0)` (`VRController.triggerValue` reads it in mouse mode) |
    | D-pad up/down, mouse wheel | Scroll | `PSVRHelper.GetAnyJoystickMaxAxis` |
+   | Options | Pause / continue (step 10) | `PSVRHelper.GetMenuButton` / `GetMenuButtonDown` |
+   | Square, Cross | Pause / continue | Native: `PSVRHelper` already reads them as the menu button |
+   | Circle (paused) | Restart | icall `Input::GetKeyDownInt`: R |
+   | Triangle (paused) | Back to the menu | icall `Input::GetKeyDownInt`: M |
 
    - **`Input.GetKey` / `GetMouseButton` are inlined icalls**, like the PSVR dialog in step 5: hooking the managed wrappers did nothing. The plugin swaps `UnityEngine.Input::GetKeyInt(UnityEngine.KeyCode)` and `UnityEngine.Input::GetMouseButton(System.Int32)` with `il2cpp_add_internal_call`; the replacements call Unity's original first, so a USB mouse and keyboard still work.
    - **Scroll lists scroll from `GetAnyJoystickMaxAxis`, not the thumbstick.** `HMUI.ScrollView` polls `IVRPlatformHelper.GetAnyJoystickMaxAxis()` while the pointer hovers it; `PSVRHelper`'s returns zero. `VRController.thumbstick` / `GetThumbstickValue` is called every frame but only feeds `VRInputModule`'s `scrollDelta`, which the lists ignore. `PSVRHelper` is the only `IVRPlatformHelper` called on PS4.
@@ -217,7 +221,13 @@ NetPad input reaches the game (step 7), so the FPFC flow is scriptable with the 
    - **No in-game toggle (dropped, Siggi's call).** The PC game has none either: `FirstPersonFlyingControllerEnableHandler` declares `kKeyToToggleFPFC = F11` but never reads it, and sets FPFC once from the `fpfc` option. Without a headset, turning FPFC off would leave no usable view.
    - **`auto`** (Siggi's design): the plugin leaves the "Connect PlayStation VR" dialog alone. `SetupHmdDeviceAsync` reopens it on `UserCanceled` unless `PSVRDeviceManager._debugSkipHmdRequirement` (0x4A) is set. The plugin hooks the managed `HmdSetupDialog.FireHmdSetupDialogCompleted` (Unity calls it with the result), and on `UserCanceled` sets that flag (the manager comes from the `Tick` hook) and turns FPFC on before the game's handler runs. The second `GetCommandLineArgs` call comes after the dialog, so "fpfc" still gets appended and the health warning is skipped. All the FPFC and input hooks are installed at launch either way, and do nothing until FPFC is on.
    - Verified with the PSVR off: `on` → menu with no input; `auto` → real dialog, Circle, menu in FPFC; `off` → no hooks, and the dialog reopens after Circle (stock behaviour). **Not yet verified:** `auto` with the PSVR connected (expected: no dialog, normal VR).
-10. **In level:** FPFC camera in gameplay. Check that the pause menu, level end and results all still work.
+10. ✅ **In level.** Done 2026-12-16, all driven by the virtual pad and the command socket with the PSVR off: start a level, pause, continue, restart, back to the menu, play to the end (Level Cleared), results → Continue.
+   - **No FPFC control in a level, as on PC.** `MouseLook.LookRotation` doesn't run there; the camera is `LocalPlayerGameCore/Origin/VRGameCore/MainCamera`. So the pad is now read and the command socket run from `PSVRDeviceManager.Tick` (every frame, every scene), not from `LookRotation`.
+   - **The level camera was in front of the pause menu** (Siggi spotted it from the oversized resume circle). With no headset it sits at (−0.35, 1.35, 2.24); the pause menu is ~2 m ahead of the player's spot (z ≈ 1.95), so 0.3 m behind the camera. The plugin moves each new `MainCamera` once to the player's head (0, 1.7, 0), where the menu's FPFC camera starts; nothing resets it. Notes, HUD and the pause menu then look as they do for a VR player. Only a camera named `MainCamera` is moved, never `MenuMainCamera`.
+   - **Pause had no button.** PC pauses from the VR controllers' menu buttons only (no key). On PS4 `PSVRHelper.GetMenuButton(Down)` reads `Input.GetButton` on two Input Manager names, which turn out to include the DS4's **Square and Cross** (Siggi remembered Move face buttons); Circle and Triangle don't pause. The plugin adds **Options**. Paused, the menu button continues.
+   - **Paused keys.** `PauseMenuManager.Update` has PC keyboard shortcuts (in the PS4 build too, via the inlined `GetKeyDownInt` icall): R restart, M menu, C continue. The plugin replaces that icall: **Circle** = R, **Triangle** = M. (Square was tried first for restart but is a native menu button, so it continued instead.)
+   - **Command socket:** `menu` (pause / continue) and `key <k>` (one frame of `GetKeyDown`: `key r` / `key m` / `key c` when paused) work in any scene; `click` needs the FPFC look control, so menus only. `ui` reports `camera`, `camera_pos` and `camera_path`, and each element's `world` position. `camera x y z` moves the current camera (debug).
+   - Testing changed and restored the player's modifiers (No Fail on for the runs, then off; all toggles off at the end). The runs are recorded as plays of Breezer (Expert) on the profile.
 11. ✅ **Command socket: list and click the UI.** Done 2026-12-16. TCP port **9888** on the PS4, one command per line, one-line JSON reply (`src/cmd.c`, `src/ui.c`; client `tools/fpfccmd.js`):
 
    | Command | Does |
@@ -250,10 +260,10 @@ FPFCMode/
 ## Risks and open questions
 
 1. **Dump tools vs the PS4 PRX.** They may need header patching or manual registration addresses. The runtime dumper is the fallback.
-2. **Native pose application.** If the PSVR XR plugin sets the camera pose below the managed layer, managed hooks won't be enough. Then hook `PSVRXRSDKPlugin.prx` or the `sceVrTracker` / `sceHmd` pose reads (e.g. `sceVrTrackerGetResult`). That's more invasive, but it doesn't depend on the game's code.
+2. ~~**Native pose application.**~~ Not an issue: with the `fpfc` option the game's own FPFC drives the camera, and in levels nothing resets the camera. If the PSVR XR plugin sets the camera pose below the managed layer, managed hooks won't be enough. Then hook `PSVRXRSDKPlugin.prx` or the `sceVrTracker` / `sceHmd` pose reads (e.g. `sceVrTrackerGetResult`). That's more invasive, but it doesn't depend on the game's code.
 3. **PSVR connected but not worn** is the target setup. Without the PSVR attached, the game loops on the system "Connect PlayStation VR" dialog (confirmed in step 4). Bypassing that would mean hooking the native `sceHmd*` / `sceHmdSetupDialog*` imports in `eboot.bin` (GoldHEN can hook imports) to report a connected headset. It's doable, but there would be no tracking data behind it, and it's a separate piece of work. Resolved in step 5: the game must run without the PSVR, and it does (the `fpfc` option + replacing the setup-dialog icall; see step 5). No `sceHmd*` import hooks were needed.
-4. **Pad conflicts.** The game or system may already react to some buttons. Choose mappings that don't collide, and swallow input while FPFC is active.
-5. **NetPad visibility.** If the game doesn't see the virtual pad through `scePadReadState`, agent-driven testing needs the command socket instead.
+4. **Pad conflicts.** Seen once: Square is a native pause button, so it can't be restart (step 10). Otherwise the game only reads the pad through `PSVRHelper`. The game or system may already react to some buttons. Choose mappings that don't collide, and swallow input while FPFC is active.
+5. ~~**NetPad visibility.**~~ Resolved: the plugin reads NetPad input (step 7). Earlier text: If the game doesn't see the virtual pad through `scePadReadState`, agent-driven testing needs the command socket instead.
 6. **Plugin load timing.** GoldHEN loads plugins early, so wait for the IL2CPP module and for `il2cpp_init` to finish.
 7. **GoldHEN 2.4b18.10** isn't a GitHub release. Any plugin built against the current 2.4-series SDK should load, but check that with the hello-world plugin.
 

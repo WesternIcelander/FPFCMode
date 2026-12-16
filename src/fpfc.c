@@ -222,8 +222,10 @@ static void hook_Tick(void *self, const MethodInfo *mi)
     g_psvr_device_manager = self;
     orig_Tick(self, mi);
     if (g_active) {
+        input_tick();
         UiFrame frame;
         input_look_frame(&frame);
+        ui_place_level_camera(&frame);
         cmd_frame(&frame); // command socket: main thread, every frame in every scene
     }
     if (g_dialog_cancel_pending && g_fire_dialog) {

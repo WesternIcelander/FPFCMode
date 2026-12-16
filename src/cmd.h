@@ -8,6 +8,10 @@
 //   ui              list the visible clickable UI elements (ids are valid until the next listing)
 //   click <id>      aim at element <id> from the last listing and click it
 //   click <text>    click the first visible, interactable element whose label or name matches
+//   menu            press the menu button: pauses a level, or continues it when paused
+//   key <k>         press a key for one frame (Input.GetKeyDown): a letter, a digit, escape, space,
+//                   return. Paused: r = restart, m = menu, c = continue (the game's PC keys)
+//   camera x y z    move the current camera (debug; in a level it starts at the player's head)
 //   ping
 //
 // Example: printf 'ui\n' | nc -q 2 <ps4-ip> 9888

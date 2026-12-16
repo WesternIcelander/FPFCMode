@@ -78,7 +78,7 @@ int main(int argc, char **argv) {
     struct { const char *name; long addr; } t[] = {
         {"GetCommandLineArgs", 0x3D9870}, {"InstallDependencies", 0x1BA5C50}, {"FPFC.OnEnable", 0x1BA3E50},
         {"PSVRHelper.GetThumbstickValue", 0x1982420}, {"Input.GetKey", 0x2EC91C0}, {"Input.GetMouseButton", 0x2EC92B0},
-        {"MouseLook.LookRotation", 0x1BA5220}, {"PSVRHelper.GetAnyJoystickMaxAxis", 0x1982360}, {"HmdSetupDialog.FireCompleted", 0x2F14160}};
-    for (int i = 0; i < 9; i++) { if (read_prx(prx, t[i].addr, b, sizeof b)) { printf("read fail\n"); return 2; } fails += check(t[i].name, b, sizeof b); }
+        {"MouseLook.LookRotation", 0x1BA5220}, {"PSVRHelper.GetAnyJoystickMaxAxis", 0x1982360}, {"HmdSetupDialog.FireCompleted", 0x2F14160}, {"PSVRHelper.GetMenuButton", 0x1982470}, {"PSVRHelper.GetMenuButtonDown", 0x1982550}};
+    for (int i = 0; i < 11; i++) { if (read_prx(prx, t[i].addr, b, sizeof b)) { printf("read fail\n"); return 2; } fails += check(t[i].name, b, sizeof b); }
     return fails ? 1 : 0;
 }

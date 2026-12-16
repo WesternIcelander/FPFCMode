@@ -30,6 +30,7 @@
 #include <string.h>
 
 #include "bridge/il2cpp_bridge.h"
+#include "input.h"
 #include "log.h"
 
 typedef struct { float x, y, z; } Vec3;
@@ -56,7 +57,7 @@ static const MethodInfo *m_find_objects, *m_name, *m_transform, *m_game_object, 
     *m_in_children, *m_in_parent, *m_one_in_parent, *m_active_enabled, *m_position, *m_parent,
     *m_transform_point, *m_inverse_dir, *m_rect, *m_world_to_screen, *m_pixel_w, *m_pixel_h, *m_alpha,
     *m_blocks, *m_ignore_parent, *m_group_interactable, *m_sel_interactable, *m_hmui_interactable,
-    *m_text, *m_inverse_point, *m_layer, *m_culling_mask, *m_is_on, *m_camera_main;
+    *m_text, *m_inverse_point, *m_layer, *m_culling_mask, *m_is_on, *m_camera_main, *m_set_position;
 
 #define CORE "UnityEngine.CoreModule"
 
@@ -80,6 +81,7 @@ static bool ui_init(void)
     c_mask = bridge_find_class("UnityEngine.UI", "UnityEngine.UI", "Mask");
     c_curved = bridge_find_class(NULL, "HMUI", "CurvedCanvasSettings");
     c_toggle = bridge_find_class("UnityEngine.UI", "UnityEngine.UI", "Toggle");
+    m_set_position = bridge_find_method_rva(CORE, "UnityEngine", "Transform", 0x02E74480); // set_position
     m_camera_main = bridge_find_method_rva(CORE, "UnityEngine", "Camera", 0x02DF8530); // get_main (static)
     m_is_on = bridge_find_method_rva("UnityEngine.UI", "UnityEngine.UI", "Toggle", 0x031BF2C0); // get_isOn
     t_curved = bridge_type_object(c_curved);
@@ -127,7 +129,7 @@ static bool ui_init(void)
                          m_active_enabled, m_position, m_parent, m_transform_point, m_inverse_dir, m_rect,
                          m_world_to_screen, m_pixel_w, m_pixel_h, m_alpha, m_blocks, m_ignore_parent,
                          m_group_interactable, m_sel_interactable, m_hmui_interactable, m_text,
-                         c_rect_mask, c_mask, t_rect_mask, t_mask, m_inverse_point, m_layer, m_culling_mask, c_curved, t_curved, c_toggle, m_is_on, m_camera_main};
+                         c_rect_mask, c_mask, t_rect_mask, t_mask, m_inverse_point, m_layer, m_culling_mask, c_curved, t_curved, c_toggle, m_is_on, m_camera_main, m_set_position};
     g_init_ok = true;
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
         if (!all[i]) {
@@ -498,8 +500,8 @@ static void out_item(UiOut *o, int id, const Item *it)
     out_json_str(o, it->types);
     out_add(o, ",\"path\":");
     out_json_str(o, it->path);
-    out_add(o, ",\"interactable\":%s,\"alpha\":%.2f,\"on_screen\":%s,\"screen\":[%.0f,%.0f],\"layer\":%d%s}",
-            it->interactable ? "true" : "false", it->alpha, it->on_screen ? "true" : "false", it->sx, it->sy, it->layer, toggle);
+    out_add(o, ",\"interactable\":%s,\"alpha\":%.2f,\"on_screen\":%s,\"screen\":[%.0f,%.0f],\"layer\":%d,\"world\":[%.2f,%.2f,%.2f]%s}",
+            it->interactable ? "true" : "false", it->alpha, it->on_screen ? "true" : "false", it->sx, it->sy, it->layer, it->world.x, it->world.y, it->world.z, toggle);
 }
 
 // --- Clicking ---------------------------------------------------------------------------------
@@ -654,6 +656,13 @@ bool ui_start(const char *line, const UiFrame *f, UiOut *o)
         object_name(cam, cam_name, sizeof(cam_name));
         out_add(o, "{\"ok\":true,\"camera\":");
         out_json_str(o, cam_name);
+        Vec3 cp = cam ? vec0(m_position, obj0(m_transform, cam)) : (Vec3){0, 0, 0};
+        out_add(o, ",\"camera_pos\":[%.2f,%.2f,%.2f]", cp.x, cp.y, cp.z);
+        char cam_path[160] = "";
+        if (cam)
+            path_of(cam, cam_path, sizeof(cam_path));
+        out_add(o, ",\"camera_path\":");
+        out_json_str(o, cam_path);
         out_add(o, ",\"culling_mask\":\"0x%x\",\"count\":%d,\"items\":[", cam ? (unsigned)int0(m_culling_mask, cam) : 0u, g_count);
         for (int i = 0; i < g_count; i++) {
             if (i)
@@ -671,12 +680,85 @@ bool ui_start(const char *line, const UiFrame *f, UiOut *o)
             arg++;
         return click_start(arg, f, o);
     }
+    if (strncmp(line, "camera ", 7) == 0) {
+        Vec3 p;
+        void *cam = camera_of(f);
+        if (!cam || sscanf(line + 7, "%f %f %f", &p.x, &p.y, &p.z) != 3) {
+            out_add(o, "{\"ok\":false,\"error\":\"camera <x> <y> <z> (world position)\"}");
+            return false;
+        }
+        ((void (*)(void *, Vec3, const MethodInfo *))FN(m_set_position))(obj0(m_transform, cam), p, m_set_position);
+        out_add(o, "{\"ok\":true}");
+        return false;
+    }
+    if (strcmp(line, "menu") == 0) {
+        input_inject_menu();
+        out_add(o, "{\"ok\":true,\"pressed\":\"menu\"}");
+        return false;
+    }
+    if (strncmp(line, "key ", 4) == 0) {
+        const char *k = line + 4;
+        while (*k == ' ')
+            k++;
+        int code = 0;
+        if (k[0] && !k[1] && ((k[0] >= 'a' && k[0] <= 'z') || (k[0] >= '0' && k[0] <= '9')))
+            code = k[0]; // KeyCode for letters and digits is their ASCII value
+        else if (k[0] >= 'A' && k[0] <= 'Z' && !k[1])
+            code = k[0] + 32;
+        else if (strcasecmp(k, "escape") == 0)
+            code = 27;
+        else if (strcasecmp(k, "space") == 0)
+            code = 32;
+        else if (strcasecmp(k, "return") == 0 || strcasecmp(k, "enter") == 0)
+            code = 13;
+        if (!code) {
+            out_add(o, "{\"ok\":false,\"error\":\"key: a letter, a digit, escape, space or return\"}");
+            return false;
+        }
+        input_inject_key(code);
+        out_add(o, "{\"ok\":true,\"pressed\":%d}", code);
+        return false;
+    }
     if (strcmp(line, "ping") == 0) {
         out_add(o, "{\"ok\":true}");
         return false;
     }
-    out_add(o, "{\"ok\":false,\"error\":\"commands: ui | click <id> | click <text> | ping\"}");
+    out_add(o, "{\"ok\":false,\"error\":\"commands: ui | click <id> | click <text> | menu | key <k> | ping\"}");
     return false;
+}
+
+// In a level the FPFC look control doesn't run, and with no headset the gameplay camera
+// (LocalPlayerGameCore/Origin/VRGameCore/MainCamera) sits at (-0.35, 1.35, 2.24): in front of
+// the pause menu, which the game puts ~2 m ahead of the player's spot, so the menu was behind
+// the camera. Put each new gameplay camera at the player's head, where the menu's FPFC camera
+// starts and a VR player stands. Nothing resets it afterwards, so this is done once per camera.
+#define PLAYER_HEAD_X 0.0f
+#define PLAYER_HEAD_Y 1.7f
+#define PLAYER_HEAD_Z 0.0f
+
+void ui_place_level_camera(const UiFrame *f)
+{
+    static void *placed;
+    static int skip;
+    if (f->mouselook || ++skip < 15) // menus have their own control; check every 15 frames
+        return;
+    skip = 0;
+    if (!ui_init())
+        return;
+    void *cam = ((void *(*)(const MethodInfo *))FN(m_camera_main))(m_camera_main);
+    if (!cam || !alive(cam) || cam == placed)
+        return;
+    placed = cam;
+    char name[64];
+    object_name(cam, name, sizeof(name));
+    if (strcmp(name, "MainCamera") != 0) // only the gameplay camera, never MenuMainCamera
+        return;
+    void *tr = obj0(m_transform, cam);
+    Vec3 before = vec0(m_position, tr);
+    Vec3 head = {PLAYER_HEAD_X, PLAYER_HEAD_Y, PLAYER_HEAD_Z};
+    ((void (*)(void *, Vec3, const MethodInfo *))FN(m_set_position))(tr, head, m_set_position);
+    LOG("level camera %s moved from (%.2f, %.2f, %.2f) to the player's head (%.2f, %.2f, %.2f)", name, before.x,
+        before.y, before.z, head.x, head.y, head.z);
 }
 
 bool ui_step(const UiFrame *f, UiOut *o)

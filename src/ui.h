@@ -23,5 +23,9 @@ typedef struct {
 bool ui_start(const char *line, const UiFrame *f, UiOut *out);
 bool ui_step(const UiFrame *f, UiOut *out);
 
+// In a level (no FPFC look control), moves each new gameplay camera to the player's head so the
+// pause menu is in view. Call every frame on the main thread.
+void ui_place_level_camera(const UiFrame *f);
+
 // True while a click is holding the (virtual) left mouse button down.
 bool ui_click_pressed(void);
