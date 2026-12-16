@@ -16,7 +16,7 @@ The main user is the CustomMaps mod (`../CustomMaps/`). Agents working on it sho
 | Area | State |
 |---|---|
 | Game dump | ✅ Complete: `../GameDump/CUSA12878-app0` (base) and `../GameDump/CUSA12878-patch0` (2.04) |
-| Build environment | ✅ Docker Desktop 28.5 (Hyper-V backend). ✅ Build image `ps4-goldhen-build` (`docker/Dockerfile`, wrapper `docker/build.sh`) builds GoldHEN's plugin template |
+| Build environment | ✅ Docker Desktop 28.5 (Hyper-V backend). ✅ Build image `ps4-goldhen-build` (Dockerfile in the shared submodule, `external/goldhen-il2cpp-bridge/docker/`; wrapper `docker/build.sh`) builds GoldHEN's plugin template |
 | Console access | ✅ `ps4` MCP: FTP, klog, screenshots, app launch/quit, virtual pad (attach first, see "Test loop") all used successfully |
 | IL2CPP dump | ✅ Done (step 3): PS4 dump + PC decompile, built-in FPFC confirmed present |
 | Plugin code | ✅ Step 5: built-in FPFC on, and the game starts **without a PSVR** straight to the main menu (no button presses). ✅ Steps 6–9: no pause without a headset, DS4 / NetPad drives FPFC from the menu into a level, and `fpfc.ini` (`enabled` on / off / auto). ✅ Step 10: pause / restart / menu / level end in a level. ✅ Step 11: command socket lists and clicks the UI. All steps done, and `auto` verified with and without the PSVR |
@@ -79,7 +79,7 @@ GoldHEN plugin (fpfc.prx, OpenOrbis C/C++)
 
 **Resolve by name, not offset.** Look up `il2cpp_domain_get`, `il2cpp_class_from_name`, `il2cpp_class_get_method_from_name` and the rest in `Il2cppUserAssemblies.prx` with `sceKernelDlsym`. Then find game methods by namespace, class and method name. Hooks then survive small rebuilds, and the offline IL2CPP dump is only needed during development. Use offsets only where name lookup fails, for example for compiler-generated names. Keep them in one header tagged `2.04`.
 
-**One shared bridge.** CustomMaps needs the same bootstrap, lookup, hooking and logging. It lives in its own repo, `../Shared/` (`bridge/`), compiled into each `.prx` (see its README.md). CustomMaps should use it rather than writing its own copy.
+**One shared bridge.** CustomMaps needs the same bootstrap, lookup, hooking and logging. It lives in its own repo (`goldhen-il2cpp-bridge`, working copy `../Shared/`), a git submodule of each plugin at `external/goldhen-il2cpp-bridge`, compiled into each `.prx` (see its README.md). CustomMaps should use it rather than writing its own copy.
 
 ### Chosen approach: switch on the built-in FPFC (step 3 result)
 
@@ -162,7 +162,7 @@ NetPad input reaches the game (step 7), so the FPFC flow is scriptable with the 
    - **PC decompile:** ilspycmd 11.3 at `../Tools/ilspycmd/`, run with `DOTNET_ROLL_FORWARD=Major`. Output: `../Analysis/PC-1.40.6/`.
      - Between 1.40.5 and 1.40.6, only three `Main.dll` classes differ, and none are FPFC classes. `PauseController.GetDefaultPausedState` gained the `hasVrFocus` check.
    - `../Analysis/` and `../Tools/` are outside this repo and shared with CustomMaps.
-4. ✅ **Hello-world plugin.** Done 2026-12-16. `src/main.c`, `src/log.c`, and the bridge, first in `src/bridge/`, since 2026-12-16 in the `../Shared` repo (`bridge/`). Verified on the console:
+4. ✅ **Hello-world plugin.** Done 2026-12-16. `src/main.c`, `src/log.c`, and the bridge, first in `src/bridge/`, since 2026-12-16 in the shared repo (`external/goldhen-il2cpp-bridge/bridge/`). Verified on the console:
 
    ```
    1.185 [FPFC] loaded v1 (99b9615) into CUSA12878 02.04 pid=90
@@ -176,7 +176,7 @@ NetPad input reaches the game (step 7), so the FPFC flow is scriptable with the 
    - **The entry points need `force_align_arg_pointer`.** GoldHEN calls `plugin_load` with a misaligned stack, and with `-O2` the first aligned SSE store crashed the game (this is what took the console down).
    - **Timing:** the runtime is ready about 2.2 s into the process, so step 5's hooks must be installed right then (no sleeps) to beat `BSAppInit`.
    - **Hooking needs a RIP-relative-safe detour.** GoldHEN's `Detour` copies the first 14 bytes verbatim, which breaks IL2CPP prologues that begin with `[rip+X]` loads. Write a relocating detour in the bridge for step 5: trampoline within ±2 GB of the target, with disp32 / rel32 fix-ups via HDE64.
-5. ✅ **Turn on the built-in FPFC.** Done 2026-12-16, with the PSVR connected (not worn). `src/fpfc.c` + the relocating detour `../Shared/bridge/hook.c` (host test: `../Shared/tests/host/run.sh`, run in the build image against real prologues from the PRX). Verified on the console:
+5. ✅ **Turn on the built-in FPFC.** Done 2026-12-16, with the PSVR connected (not worn). `src/fpfc.c` + the relocating detour `bridge/hook.c` in the shared repo (host test: its `tests/host/run.sh`, run in the build image against real prologues from the PRX). Verified on the console:
 
    ```
     2.365 [FPFC] IL2CPP runtime ready (il2cpp_init returned), corlib=210b0b1b8
@@ -249,14 +249,16 @@ NetPad input reaches the game (step 7), so the FPFC flow is scriptable with the 
 FPFCMode/
   PLAN.md
   Makefile          OpenOrbis / GoldHEN SDK build (runs inside the Docker image)
-  docker/           Dockerfile (+ build.ps1 / build.sh wrappers)
+  docker/           build.sh wrapper (the Dockerfile is in the shared submodule)
+  external/goldhen-il2cpp-bridge/   submodule: the shared repo (below)
   fpfc.ini          sample settings (deploy to /data/beatsaber/fpfc.ini)
   src/  include/    plugin sources
   tools/            only what the ps4 MCP doesn't cover (fpfccmd.js: command socket client)
   docs/             hooked methods and findings, per game version
-../Shared/         separate repo, shared with CustomMaps: IL2CPP bridge + detour (bridge/),
-                   hook host test (tests/host/run.sh). The Makefile builds bridge/*.c from it
-                   (SHARED=../Shared); the plugin log's version string includes its commit.
+../Shared/         working copy of the shared repo (goldhen-il2cpp-bridge), also used by CustomMaps:
+                   IL2CPP bridge + detour (bridge/), Dockerfile, hook host test (tests/host/run.sh).
+                   The Makefile builds bridge/*.c from the submodule; docker/build.sh SHARED=../Shared
+                   builds against the working copy. The plugin log's version string includes its commit.
 ```
 
 ## Risks and open questions

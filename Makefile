@@ -4,8 +4,9 @@
 TARGET_NAME := fpfc
 VERSION     := 0x00000001
 
-# Shared code (IL2CPP bridge, detour), a sibling repo: PS4/Shared. See its README.md.
-SHARED      ?= ../Shared
+# Shared code (IL2CPP bridge, detour): the goldhen-il2cpp-bridge submodule. See its README.md.
+# To build against the working copy next to this repo: docker/build.sh SHARED=../Shared
+SHARED      ?= external/goldhen-il2cpp-bridge
 
 TOOLCHAIN   := $(OO_PS4_TOOLCHAIN)
 GH_SDK      := $(GOLDHEN_SDK)
@@ -37,7 +38,7 @@ LDFLAGS := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x -e _init --eh-frame-h
 all: $(BINDIR)/$(TARGET_NAME).prx
 
 ifeq ($(SHARED_C),)
-$(error $(SHARED)/bridge not found: clone the Shared repo next to this one, or set SHARED=)
+$(error $(SHARED)/bridge not found: run git submodule update --init)
 endif
 
 $(BINDIR)/$(TARGET_NAME).prx: $(OBJS) | $(BINDIR)
