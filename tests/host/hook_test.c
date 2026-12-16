@@ -38,21 +38,28 @@ static int check(const char *name, const uint8_t *bytes, size_t n) {
     void *tramp = NULL;
     if (!hook_install(name, (uintptr_t)fn, replacement_stub, &tramp)) { printf("FAIL %s: install\n", name); return 1; }
 
-    int fails = 0; size_t off = 0;
+    // Walk the original and the trampoline side by side: every branch / RIP-relative operand
+    // must resolve to the same absolute address (short branches get widened, so offsets differ).
+    int fails = 0; size_t off = 0, toff = 0;
     while (off < 14) {
+        hde64s hs, ht;
+        unsigned len = hde64_disasm(orig_copy + off, &hs);
+        unsigned tlen = hde64_disasm((uint8_t *)tramp + toff, &ht);
         int k1, k2;
         int64_t t_orig = operand_target(orig_copy + off, &k1);
-        // orig_copy lives elsewhere, so recompute relative to fn's address
-        hde64s hs; unsigned len = hde64_disasm(orig_copy + off, &hs);
+        if (!k1 && (hs.flags & F_RELATIVE) && (hs.flags & F_IMM8)) {
+            k1 = 2; t_orig = (int64_t)(uintptr_t)(orig_copy + off) + len + (int8_t)orig_copy[off + len - 1];
+        }
         if (k1) t_orig = t_orig - (int64_t)(uintptr_t)(orig_copy + off) + (int64_t)(uintptr_t)(fn + off);
-        int64_t t_tramp = operand_target((uint8_t *)tramp + off, &k2);
+        int64_t t_tramp = operand_target((uint8_t *)tramp + toff, &k2);
         if (k1 != k2 || t_orig != t_tramp) { printf("FAIL %s +%zu: kind %d/%d target %lx vs %lx\n", name, off, k1, k2, (long)t_orig, (long)t_tramp); fails++; }
-        else if (k1) printf("  ok %s +%zu: %s -> %lx\n", name, off, k1 == 1 ? "rip-rel" : "rel32", (long)t_tramp);
-        off += len;
+        else if (k1) printf("  ok %s +%zu: %s -> %lx\n", name, off, k1 == 1 ? "rip-rel" : "branch", (long)t_tramp);
+        off += len; toff += tlen;
     }
     // jump back
-    uint8_t *jb = (uint8_t *)tramp + off; uint64_t dest; memcpy(&dest, jb + 6, 8);
-    if (jb[0] != 0xFF || jb[1] != 0x25 || dest != (uint64_t)(uintptr_t)(fn + off)) { printf("FAIL %s: jump back\n", name); fails++; }
+    { uint8_t *jb = (uint8_t *)tramp + toff; uint64_t dest; memcpy(&dest, jb + 6, 8);
+      if (jb[0] != 0xFF || jb[1] != 0x25 || dest != (uint64_t)(uintptr_t)(fn + off)) { printf("FAIL %s: jump back\n", name); fails++; } }
+    uint64_t dest;
     // patched target jumps to replacement
     memcpy(&dest, fn + 6, 8);
     if (fn[0] != 0xFF || fn[1] != 0x25 || dest != (uint64_t)(uintptr_t)replacement_stub) { printf("FAIL %s: target patch\n", name); fails++; }
@@ -69,7 +76,9 @@ static int read_prx(const char *path, long addr, uint8_t *out, size_t n) {
 int main(int argc, char **argv) {
     const char *prx = argv[1]; int fails = 0; uint8_t b[48];
     struct { const char *name; long addr; } t[] = {
-        {"GetCommandLineArgs", 0x3D9870}, {"InstallDependencies", 0x1BA5C50}, {"FPFC.OnEnable", 0x1BA3E50}};
-    for (int i = 0; i < 3; i++) { if (read_prx(prx, t[i].addr, b, sizeof b)) { printf("read fail\n"); return 2; } fails += check(t[i].name, b, sizeof b); }
+        {"GetCommandLineArgs", 0x3D9870}, {"InstallDependencies", 0x1BA5C50}, {"FPFC.OnEnable", 0x1BA3E50},
+        {"PSVRHelper.GetThumbstickValue", 0x1982420}, {"Input.GetKey", 0x2EC91C0}, {"Input.GetMouseButton", 0x2EC92B0},
+        {"MouseLook.LookRotation", 0x1BA5220}, {"PSVRHelper.GetAnyJoystickMaxAxis", 0x1982360}};
+    for (int i = 0; i < 8; i++) { if (read_prx(prx, t[i].addr, b, sizeof b)) { printf("read fail\n"); return 2; } fails += check(t[i].name, b, sizeof b); }
     return fails ? 1 : 0;
 }

@@ -11,6 +11,7 @@
 
 #include "bridge/il2cpp_bridge.h"
 #include "fpfc.h"
+#include "input.h"
 #include "log.h"
 
 #define attr_public __attribute__((visibility("default")))
@@ -32,7 +33,7 @@ static volatile int g_hooks_failed = -1;
 // Runs on the game's main thread right after il2cpp_init returns, before any managed code.
 static void on_runtime_ready(void)
 {
-    g_hooks_failed = fpfc_install_hooks();
+    g_hooks_failed = fpfc_install_hooks() + input_install_hooks();
 }
 
 static void *attr_entry main_thread(void *arg)

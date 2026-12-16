@@ -73,50 +73,94 @@ static int imm_size(uint32_t flags)
 }
 
 // Copy whole instructions from `src` covering at least ABS_JMP_SIZE bytes into `dst`
-// (which will execute at address `dst`), fixing RIP-relative displacements and rel32
-// branches. Returns the number of source bytes copied, or 0 if it can't be relocated.
-static size_t relocate_prologue(const char *name, uintptr_t src, uint8_t *dst)
+// (which will execute at address `dst`), fixing RIP-relative displacements and rel32 branches,
+// and widening short (rel8) jcc/jmp to rel32. Returns the number of source bytes copied (0 if the
+// prologue can't be relocated) and stores the number of trampoline bytes written in *dst_len.
+static size_t relocate_prologue(const char *name, uintptr_t src, uint8_t *dst, size_t *dst_len)
 {
-    size_t off = 0;
+    size_t off = 0, out = 0;
+    uintptr_t short_targets[8];
+    int n_short = 0;
     while (off < ABS_JMP_SIZE) {
         hde64s hs;
-        unsigned len = hde64_disasm((const void *)(src + off), &hs);
+        const uint8_t *ip = (const uint8_t *)(src + off);
+        unsigned len = hde64_disasm(ip, &hs);
         if ((hs.flags & F_ERROR) || len == 0 || off + len > MAX_PROLOGUE) {
             LOG("hook %s: can't decode instruction at +%zu", name, off);
             return 0;
         }
-        memcpy(dst + off, (const void *)(src + off), len);
-        int64_t delta = (int64_t)((src + off) - ((uintptr_t)dst + off));
+        uintptr_t next = src + off + len; // where the original instruction's RIP points
+        uint8_t *d = dst + out;
 
+        if ((hs.flags & F_RELATIVE) && (hs.flags & F_IMM8)) {
+            // Short branch: jcc rel8 (70..7F) -> 0F 80+cc rel32; jmp rel8 (EB) -> E9 rel32.
+            uintptr_t target = next + (int8_t)ip[len - 1];
+            if (n_short == 8)
+                return 0;
+            short_targets[n_short++] = target;
+            size_t n;
+            if (hs.opcode >= 0x70 && hs.opcode <= 0x7F && len == 2) {
+                d[0] = 0x0F;
+                d[1] = (uint8_t)(0x80 + (hs.opcode - 0x70));
+                n = 6;
+            } else if (hs.opcode == 0xEB && len == 2) {
+                d[0] = 0xE9;
+                n = 5;
+            } else {
+                LOG("hook %s: unsupported short branch (opcode %02x) at +%zu", name, hs.opcode, off);
+                return 0;
+            }
+            int64_t rel = (int64_t)target - (int64_t)((uintptr_t)d + n);
+            if (rel != (int32_t)rel) {
+                LOG("hook %s: widened branch out of range", name);
+                return 0;
+            }
+            int32_t rel32 = (int32_t)rel;
+            memcpy(d + n - 4, &rel32, 4);
+            off += len;
+            out += n;
+            continue;
+        }
+
+        memcpy(d, ip, len);
+        int64_t delta = (int64_t)(src + off) - (int64_t)(uintptr_t)d;
         if ((hs.flags & F_MODRM) && hs.modrm_mod == 0 && hs.modrm_rm == 5) {
             // RIP-relative memory operand: disp32 sits just before any immediate.
             size_t disp_at = len - imm_size(hs.flags) - 4;
             int32_t disp;
-            memcpy(&disp, dst + off + disp_at, 4);
+            memcpy(&disp, d + disp_at, 4);
             int64_t nd = (int64_t)disp + delta;
             if (nd != (int32_t)nd) {
                 LOG("hook %s: rip-relative operand out of range", name);
                 return 0;
             }
             int32_t nd32 = (int32_t)nd;
-            memcpy(dst + off + disp_at, &nd32, 4);
+            memcpy(d + disp_at, &nd32, 4);
         } else if (hs.flags & F_RELATIVE) {
             if (!(hs.flags & F_IMM32)) {
-                LOG("hook %s: short relative branch in prologue at +%zu (unsupported)", name, off);
+                LOG("hook %s: unsupported relative operand at +%zu", name, off);
                 return 0;
             }
             int32_t rel;
-            memcpy(&rel, dst + off + len - 4, 4);
+            memcpy(&rel, d + len - 4, 4);
             int64_t nr = (int64_t)rel + delta;
             if (nr != (int32_t)nr) {
                 LOG("hook %s: branch out of range", name);
                 return 0;
             }
             int32_t nr32 = (int32_t)nr;
-            memcpy(dst + off + len - 4, &nr32, 4);
+            memcpy(d + len - 4, &nr32, 4);
         }
         off += len;
+        out += len;
     }
+    // A branch back into the bytes we overwrite would land in the middle of the jump.
+    for (int i = 0; i < n_short; i++)
+        if (short_targets[i] > src && short_targets[i] < src + off) {
+            LOG("hook %s: short branch jumps into the patched prologue", name);
+            return 0;
+        }
+    *dst_len = out;
     return off;
 }
 
@@ -131,10 +175,15 @@ bool hook_install(const char *name, uintptr_t target, void *replacement, void **
         LOG("hook %s: no trampoline memory near %p", name, (void *)target);
         return false;
     }
-    size_t copied = relocate_prologue(name, target, tramp);
+    size_t tramp_len = 0;
+    size_t copied = relocate_prologue(name, target, tramp, &tramp_len);
     if (!copied)
         return false;
-    write_abs_jmp(tramp + copied, target + copied);
+    if (tramp_len + ABS_JMP_SIZE > SLOT_SIZE) {
+        LOG("hook %s: trampoline too long (%zu bytes)", name, tramp_len);
+        return false;
+    }
+    write_abs_jmp(tramp + tramp_len, target + copied);
 
     if (sceKernelMprotect((void *)(target & ~0x3FFFULL), 0x8000, PROT_RWX) != 0) {
         LOG("hook %s: mprotect failed", name);
