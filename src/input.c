@@ -13,6 +13,10 @@
 //                                 while hovered; the PS4 helper returns zero. Not the thumbstick:
 //                                 that only feeds VRInputModule's scrollDelta, which lists ignore)
 //
+// The mouse wheel goes into the same hook, as on PC: there DevicelessVRHelper.GetAnyJoystickMaxAxis
+// returns Input.GetAxis("Mouse ScrollWheel") on both axes. PS4 has no GetAxis icall, so it uses
+// Input.mouseScrollDelta scaled by 0.1 (the default sensitivity of that input axis).
+//
 // Input.GetKey / GetMouseButton are engine icalls that IL2CPP inlines into callers (as with the
 // PSVR setup dialog), so they are replaced at the icall level with il2cpp_add_internal_call,
 // not hooked as managed methods. The replacements call Unity's original first.
@@ -35,6 +39,7 @@
 #include "bridge/hook.h"
 #include "bridge/il2cpp_bridge.h"
 #include "config.h"
+#include "fpfc.h"
 #include "log.h"
 
 #define STICK_DEADZONE 0.2f // fraction of full deflection
@@ -65,6 +70,9 @@ static LookRotation_fn orig_LookRotation;
 static IcallIntBool_fn orig_GetKeyInt;      // icall UnityEngine.Input::GetKeyInt(UnityEngine.KeyCode)
 static IcallIntBool_fn orig_GetMouseButton; // icall UnityEngine.Input::GetMouseButton(System.Int32)
 static GetAxis_fn orig_GetAnyJoystickMaxAxis;
+typedef void (*GetScrollDelta_fn)(Vec2 *out);
+static GetScrollDelta_fn icall_mouseScrollDelta; // UnityEngine.Input::get_mouseScrollDelta_Injected
+#define MOUSE_SCROLL_SENSITIVITY 0.1f
 
 static struct {
     int32_t handle;       // < 0: not open
@@ -197,9 +205,28 @@ static Vec2 add_dpad_scroll(Vec2 v)
     return v;
 }
 
+static Vec2 add_mouse_scroll(Vec2 v)
+{
+    if (!icall_mouseScrollDelta)
+        return v;
+    Vec2 d = {0.0f, 0.0f};
+    icall_mouseScrollDelta(&d);
+    if (d.y != 0.0f) {
+        static int logged;
+        if (logged++ < 3)
+            LOG("input: mouse wheel %.2f", d.y);
+        v.x += d.y * MOUSE_SCROLL_SENSITIVITY;
+        v.y += d.y * MOUSE_SCROLL_SENSITIVITY;
+    }
+    return v;
+}
+
 static Vec2 hook_GetAnyJoystickMaxAxis(void *self, const MethodInfo *mi)
 {
-    return add_dpad_scroll(orig_GetAnyJoystickMaxAxis(self, mi));
+    Vec2 v = orig_GetAnyJoystickMaxAxis(self, mi);
+    if (!fpfc_active())
+        return v;
+    return add_mouse_scroll(add_dpad_scroll(v));
 }
 
 // Swap an engine icall for `replacement`, keeping Unity's implementation in *original.
@@ -235,6 +262,11 @@ int input_install_hooks(void)
     const MethodInfo *axis = bridge_find_method("HMLib", "", "PSVRHelper", "GetAnyJoystickMaxAxis", 0);
     if (!hook_install("PSVRHelper.GetAnyJoystickMaxAxis", mptr(axis), (void *)hook_GetAnyJoystickMaxAxis,
                       (void **)&orig_GetAnyJoystickMaxAxis))
+        failed++;
+    icall_mouseScrollDelta = (GetScrollDelta_fn)il2cpp.resolve_icall(
+        "UnityEngine.Input::get_mouseScrollDelta_Injected(UnityEngine.Vector2&)");
+    LOG("icall Input::get_mouseScrollDelta_Injected at %p", (void *)icall_mouseScrollDelta);
+    if (!icall_mouseScrollDelta)
         failed++;
     LOG("input hooks installed, %d failed", failed);
     return failed;
