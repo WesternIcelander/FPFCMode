@@ -1,0 +1,137 @@
+// Step 5: switch on the game's built-in FPFC (see PLAN.md "Chosen approach").
+//
+// 1. FirstPersonFlyingControllerEnableHandler.InstallDependencies is wrapped: after the original
+//    runs, FPFC is forced on if the "fpfc" option didn't enable it. This is what actually turns
+//    FPFC on in patch 2.04 (verified on the console, ~21 s after launch).
+// 2. CustomizableEnvironmentCommandLineArgsProvider.GetCommandLineArgs() gets "fpfc" appended, as
+//    the PC launch option would. The PS4 build has never been seen calling it; kept in case a
+//    later code path does.
+// 3. FirstPersonFlyingController.OnEnable is wrapped to log that FPFC really turned on.
+
+#include "fpfc.h"
+
+#include <stdbool.h>
+#include <string.h>
+
+#include "bridge/hook.h"
+#include "bridge/il2cpp_bridge.h"
+#include "log.h"
+
+#define FPFC_ARG "fpfc"
+
+typedef Il2CppArray *(*GetArgs_fn)(const MethodInfo *);
+// BGLib.DotnetExtension.CommandLine.CommandLineParserResult is a 24-byte struct, so IL2CPP passes it
+// by value, on the stack (SysV: >16 bytes goes in memory), not as a pointer.
+typedef struct CommandLineParserResult {
+    void *applicationPath;     // string
+    void *_parsed;             // IReadOnlyDictionary<ArgumentOption, string>
+    void *unexpectedArguments; // IReadOnlyList<string>
+} CommandLineParserResult;
+_Static_assert(sizeof(CommandLineParserResult) == 24, "layout");
+
+typedef void (*InstallDeps_fn)(void *self, CommandLineParserResult result, const MethodInfo *);
+typedef bool (*GetBool_fn)(void *self, const MethodInfo *);
+typedef void (*SetBool_fn)(void *self, bool value, const MethodInfo *);
+typedef void (*OnEnable_fn)(void *self, const MethodInfo *);
+
+static GetArgs_fn orig_GetCommandLineArgs;
+static InstallDeps_fn orig_InstallDependencies;
+static OnEnable_fn orig_OnEnable;
+
+static Il2CppClass *g_string_class;
+static const MethodInfo *g_get_enabled; // FirstPersonFlyingControllerEnableHandler.get_flyingControllerEnabled
+static const MethodInfo *g_set_enabled; // ...set_flyingControllerEnabled
+
+static bool str_equals_ascii(Il2CppString *s, const char *ascii)
+{
+    char buf[64];
+    return s && strcmp(bridge_string_ascii(s, buf, sizeof(buf)), ascii) == 0;
+}
+
+static Il2CppArray *hook_GetCommandLineArgs(const MethodInfo *mi)
+{
+    Il2CppArray *args = orig_GetCommandLineArgs(mi);
+    uintptr_t n = args ? il2cpp.array_length(args) : 0;
+
+    static int calls;
+    bool log_it = calls++ < 3;
+    if (log_it) {
+        LOG("GetCommandLineArgs call %d: %lu original arg(s)", calls, (unsigned long)n);
+        for (uintptr_t i = 0; i < n && i < 8; i++) {
+            char buf[128];
+            LOG("  arg[%lu] = \"%s\"", (unsigned long)i,
+                bridge_string_ascii((Il2CppString *)bridge_array_data(args)[i], buf, sizeof(buf)));
+        }
+    }
+
+    for (uintptr_t i = 0; i < n; i++)
+        if (str_equals_ascii((Il2CppString *)bridge_array_data(args)[i], FPFC_ARG))
+            return args;
+
+    if (!g_string_class) {
+        LOG("System.String class missing, can't add \"" FPFC_ARG "\"");
+        return args;
+    }
+    Il2CppArray *out = il2cpp.array_new(g_string_class, n + 1);
+    if (!out)
+        return args;
+    for (uintptr_t i = 0; i < n; i++)
+        bridge_array_set_ref(out, i, bridge_array_data(args)[i]);
+    bridge_array_set_ref(out, n, il2cpp.string_new(FPFC_ARG));
+    if (log_it)
+        LOG("  -> returning %lu arg(s) with \"" FPFC_ARG "\" appended", (unsigned long)(n + 1));
+    return out;
+}
+
+static void hook_InstallDependencies(void *self, CommandLineParserResult result, const MethodInfo *mi)
+{
+    LOG("InstallDependencies(%p) entered, applicationPath=%p parsed=%p", self, result.applicationPath, result._parsed);
+    orig_InstallDependencies(self, result, mi);
+    bool enabled = g_get_enabled ? ((GetBool_fn)g_get_enabled->methodPointer)(self, g_get_enabled) : false;
+    LOG("FirstPersonFlyingControllerEnableHandler.InstallDependencies(%p): flyingControllerEnabled=%d", self,
+        enabled);
+    if (!enabled && g_set_enabled) {
+        LOG("  FPFC flag didn't take, forcing flyingControllerEnabled = true");
+        ((SetBool_fn)g_set_enabled->methodPointer)(self, true, g_set_enabled);
+    }
+}
+
+static void hook_OnEnable(void *self, const MethodInfo *mi)
+{
+    LOG("FirstPersonFlyingController.OnEnable(%p): FPFC is turning on", self);
+    orig_OnEnable(self, mi);
+    LOG("FirstPersonFlyingController.OnEnable done");
+}
+
+static uintptr_t method_ptr(const MethodInfo *m) { return m ? (uintptr_t)m->methodPointer : 0; }
+
+int fpfc_install_hooks(void)
+{
+    int failed = 0;
+
+    g_string_class = bridge_find_class("mscorlib", "System", "String");
+
+    const MethodInfo *get_args = bridge_find_method(NULL, "BGLib.AppFlow.Initialization",
+                                                    "CustomizableEnvironmentCommandLineArgsProvider",
+                                                    "GetCommandLineArgs", 0);
+    if (!hook_install("GetCommandLineArgs", method_ptr(get_args), (void *)hook_GetCommandLineArgs,
+                      (void **)&orig_GetCommandLineArgs))
+        failed++;
+
+    g_get_enabled = bridge_find_method("Main", "", "FirstPersonFlyingControllerEnableHandler",
+                                       "get_flyingControllerEnabled", 0);
+    g_set_enabled = bridge_find_method("Main", "", "FirstPersonFlyingControllerEnableHandler",
+                                       "set_flyingControllerEnabled", 1);
+    const MethodInfo *install = bridge_find_method("Main", "", "FirstPersonFlyingControllerEnableHandler",
+                                                   "InstallDependencies", 1);
+    if (!hook_install("InstallDependencies", method_ptr(install), (void *)hook_InstallDependencies,
+                      (void **)&orig_InstallDependencies))
+        failed++;
+
+    const MethodInfo *on_enable = bridge_find_method("Main", "", "FirstPersonFlyingController", "OnEnable", 0);
+    if (!hook_install("FPFC.OnEnable", method_ptr(on_enable), (void *)hook_OnEnable, (void **)&orig_OnEnable))
+        failed++;
+
+    LOG("FPFC hooks installed, %d failed", failed);
+    return failed;
+}

@@ -1,6 +1,5 @@
 // FPFCMode: first-person flying camera for Beat Saber on PS4 (GoldHEN plugin).
-// Step 4 (hello world): find the IL2CPP module, resolve the il2cpp API, look up one
-// method by name and compare it with the offline dump.
+// Waits for the IL2CPP runtime, then installs the FPFC hooks (src/fpfc.c).
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -11,6 +10,7 @@
 #include <orbis/libkernel.h>
 
 #include "bridge/il2cpp_bridge.h"
+#include "fpfc.h"
 #include "log.h"
 
 #define attr_public __attribute__((visibility("default")))
@@ -27,14 +27,21 @@ attr_public uint32_t g_pluginVersion = FPFC_VERSION;
 // From the offline dump of patch 2.04 (docs/ps4-il2cpp-findings.md), used only as a cross-check.
 #define DUMP_RVA_INSTALL_DEPENDENCIES 0x01BA5C50u
 
+static volatile int g_hooks_failed = -1;
+
+// Runs on the game's main thread right after il2cpp_init returns, before any managed code.
+static void on_runtime_ready(void)
+{
+    g_hooks_failed = fpfc_install_hooks();
+}
+
 static void *attr_entry main_thread(void *arg)
 {
-    if (!bridge_wait_for_module(120 * 1000))
+    if (!bridge_start(120 * 1000, on_runtime_ready))
         goto out;
-    if (bridge_resolve_api() != 0)
+    if (!bridge_wait_ready(120 * 1000))
         goto out;
-    if (!bridge_wait_for_runtime(120 * 1000))
-        goto out;
+    int failed = g_hooks_failed;
 
     uintptr_t addr = bridge_method_addr("Main", "", "FirstPersonFlyingControllerEnableHandler",
                                         "InstallDependencies", 1);
@@ -42,7 +49,7 @@ static void *attr_entry main_thread(void *arg)
     LOG("FirstPersonFlyingControllerEnableHandler.InstallDependencies at %p (rva 0x%lx, dump 0x%x) -> %s",
         (void *)addr, (unsigned long)rva, DUMP_RVA_INSTALL_DEPENDENCIES,
         rva == DUMP_RVA_INSTALL_DEPENDENCIES ? "MATCH" : "MISMATCH");
-    notify("FPFC: IL2CPP bridge %s", rva == DUMP_RVA_INSTALL_DEPENDENCIES ? "OK" : "rva mismatch");
+    notify("FPFC: %s", failed ? "some hooks failed (see fpfc.log)" : "hooks installed");
 
 out:
     LOG("main thread done");

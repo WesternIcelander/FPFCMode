@@ -4,6 +4,7 @@
 #include <strings.h>
 #include <string.h>
 
+#include "bridge/hook.h"
 #include "log.h"
 
 Il2CppApi il2cpp;
@@ -45,13 +46,14 @@ static bool find_module(void)
 
 bool bridge_wait_for_module(uint32_t timeout_ms)
 {
-    for (uint32_t waited = 0; waited <= timeout_ms; waited += 50) {
+    // Poll fast: il2cpp_init must be hooked before the player calls it.
+    for (uint32_t waited = 0; waited <= timeout_ms; waited += 1) {
         if (find_module()) {
             LOG("module %s handle=%d base=0x%lx code_size=0x%x (after ~%u ms)", il2cpp_module.name,
                 il2cpp_module.handle, (unsigned long)il2cpp_module.base, il2cpp_module.code_size, waited);
             return true;
         }
-        sceKernelUsleep(50 * 1000);
+        sceKernelUsleep(1000);
     }
     LOG("timed out after %u ms waiting for the IL2CPP module", timeout_ms);
     return false;
@@ -80,26 +82,104 @@ int bridge_resolve_api(void)
     RESOLVE(thread_attach, "il2cpp_thread_attach");
     RESOLVE(string_new, "il2cpp_string_new");
     RESOLVE(array_new, "il2cpp_array_new");
+    RESOLVE(array_length, "il2cpp_array_length");
+    RESOLVE(string_chars, "il2cpp_string_chars");
+    RESOLVE(string_length, "il2cpp_string_length");
+    if (sceKernelDlsym(il2cpp_module.handle, "il2cpp_gc_wbarrier_set_field", (void **)&il2cpp.gc_wbarrier_set_field) != 0)
+        il2cpp.gc_wbarrier_set_field = NULL;
     LOG("il2cpp API resolved, %d failed (il2cpp_domain_get=%p)", failed, (void *)il2cpp.domain_get);
     return failed;
 }
 
-bool bridge_wait_for_runtime(uint32_t timeout_ms)
+// --- Runtime-ready detection -------------------------------------------------------------
+// il2cpp_get_corlib() turns non-null *during* il2cpp_init, so polling it races with init
+// (calling domain_get/thread_attach mid-init crashed the game). Instead, hook il2cpp_init and
+// il2cpp_init_utf16: the ready callback then runs on the game's main thread right after init
+// returns, before any managed code.
+
+typedef int (*il2cpp_init_fn)(const void *domain_name);
+static il2cpp_init_fn orig_init, orig_init_utf16;
+static bridge_ready_fn g_ready_cb;
+static volatile int g_ready_started; // guards against both init hooks firing
+static volatile int g_ready;         // set only after the callback has finished
+
+static void run_ready(const char *how)
 {
-    if (!il2cpp.get_corlib || !il2cpp.domain_get || !il2cpp.thread_attach)
+    if (__sync_lock_test_and_set(&g_ready_started, 1))
+        return;
+    LOG("IL2CPP runtime ready (%s), corlib=%p", how, (void *)il2cpp.get_corlib());
+    if (g_ready_cb)
+        g_ready_cb();
+    __sync_synchronize();
+    g_ready = 1;
+}
+
+static int hook_il2cpp_init(const void *name)
+{
+    int r = orig_init(name);
+    run_ready("il2cpp_init returned");
+    return r;
+}
+
+static int hook_il2cpp_init_utf16(const void *name)
+{
+    int r = orig_init_utf16(name);
+    run_ready("il2cpp_init_utf16 returned");
+    return r;
+}
+
+static void log_bytes(const char *what, uintptr_t p)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    LOG("%s at %p (rva 0x%lx): %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x "
+        "%02x %02x %02x %02x",
+        what, (void *)p, (unsigned long)bridge_rva(p), b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9],
+        b[10], b[11], b[12], b[13], b[14], b[15], b[16], b[17], b[18], b[19]);
+}
+
+bool bridge_start(uint32_t timeout_ms, bridge_ready_fn on_ready)
+{
+    g_ready_cb = on_ready;
+    if (!bridge_wait_for_module(timeout_ms))
         return false;
-    // il2cpp_get_corlib just returns a static that il2cpp_init sets, so polling it is side-effect free.
-    // (il2cpp_domain_get would lazily create the domain, so don't poll that.)
-    for (uint32_t waited = 0; waited <= timeout_ms; waited += 50) {
-        if (il2cpp.get_corlib()) {
-            Il2CppDomain *domain = il2cpp.domain_get();
-            il2cpp.thread_attach(domain);
-            LOG("IL2CPP runtime ready after ~%u ms, domain=%p, thread attached", waited, (void *)domain);
-            return true;
-        }
-        sceKernelUsleep(50 * 1000);
+    if (bridge_resolve_api() != 0)
+        return false;
+
+    void *init = NULL, *init16 = NULL;
+    sceKernelDlsym(il2cpp_module.handle, "il2cpp_init", &init);
+    sceKernelDlsym(il2cpp_module.handle, "il2cpp_init_utf16", &init16);
+
+    if (il2cpp.get_corlib()) {
+        // Too late to hook init: it already ran (or is running). Give it time to finish.
+        LOG("il2cpp_init already started; falling back to a 2 s delay");
+        sceKernelUsleep(2000 * 1000);
+        il2cpp.thread_attach(il2cpp.domain_get());
+        run_ready("late fallback");
+        return true;
     }
-    LOG("timed out after %u ms waiting for il2cpp_init", timeout_ms);
+    bool ok = false;
+    if (init) {
+        log_bytes("il2cpp_init", (uintptr_t)init);
+        ok |= hook_install("il2cpp_init", (uintptr_t)init, (void *)hook_il2cpp_init, (void **)&orig_init);
+    }
+    if (init16) {
+        log_bytes("il2cpp_init_utf16", (uintptr_t)init16);
+        ok |= hook_install("il2cpp_init_utf16", (uintptr_t)init16, (void *)hook_il2cpp_init_utf16,
+                           (void **)&orig_init_utf16);
+    }
+    if (!ok)
+        LOG("could not hook il2cpp_init; FPFC hooks will not be installed");
+    return ok;
+}
+
+bool bridge_wait_ready(uint32_t timeout_ms)
+{
+    for (uint32_t waited = 0; waited <= timeout_ms; waited += 10) {
+        if (g_ready)
+            return true;
+        sceKernelUsleep(10 * 1000);
+    }
+    LOG("timed out after %u ms waiting for il2cpp_init to return", timeout_ms);
     return false;
 }
 
@@ -147,4 +227,28 @@ uintptr_t bridge_method_addr(const char *assembly, const char *ns, const char *k
 {
     const MethodInfo *m = bridge_find_method(assembly, ns, klass, method, argc);
     return m ? (uintptr_t)m->methodPointer : 0;
+}
+
+void bridge_array_set_ref(Il2CppArray *a, uintptr_t index, void *value)
+{
+    void **slot = bridge_array_data(a) + index;
+    if (il2cpp.gc_wbarrier_set_field)
+        il2cpp.gc_wbarrier_set_field((Il2CppObject *)a, slot, value);
+    else
+        *slot = value;
+}
+
+char *bridge_string_ascii(Il2CppString *s, char *out, size_t cap)
+{
+    if (!cap)
+        return out;
+    size_t n = 0;
+    if (s) {
+        const uint16_t *c = il2cpp.string_chars(s);
+        int32_t len = il2cpp.string_length(s);
+        for (int32_t i = 0; i < len && n + 1 < cap; i++)
+            out[n++] = c[i] < 0x80 ? (char)c[i] : '?';
+    }
+    out[n] = 0;
+    return out;
 }

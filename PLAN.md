@@ -19,7 +19,7 @@ The main user is the CustomMaps mod (`../CustomMaps/`). Agents working on it sho
 | Build environment | ✅ Docker Desktop 28.5 (Hyper-V backend). ✅ Build image `ps4-goldhen-build` (`docker/Dockerfile`, wrapper `docker/build.sh`) builds GoldHEN's plugin template |
 | Console access | ✅ `ps4` MCP: FTP, klog, screenshots, app launch/quit, virtual pad (attach first, see "Test loop") all used successfully |
 | IL2CPP dump | ✅ Done (step 3): PS4 dump + PC decompile, built-in FPFC confirmed present |
-| Plugin code | ✅ Step 4: hello-world plugin runs in the game, il2cpp name lookup verified against the dump. ⬜ Step 5 next |
+| Plugin code | ✅ Step 5: built-in FPFC switched on in the game (`FirstPersonFlyingController.OnEnable` runs). ⬜ Step 6 next |
 
 ## Environment
 
@@ -138,7 +138,8 @@ Lessons from step 4 (2026-12-16):
 - **Plugin logging goes to `/data/beatsaber/fpfc.log`, not klog.** On this retail console, neither `printf` (GoldHEN `TTYRedirect = 0`) nor `sceKernelDebugOutText` from the game process reaches the klog server. klog still shows system events such as `launchApp`, `notifyAppCrash` and GoldHEN's own lines. The file is truncated at each game start.
 - **NetPad: attach first.** Run `pad_start` + `pad_attach` on the home screen *before* `klog_start` and before launching the game. When attach fails, it leaves an orphan controller that blocks the physical pad behind a "Who is using this controller?" prompt. Clearing that needs a console reboot (rest mode isn't enough). If a reboot is needed, unplug the physical controller first so the virtual one gets player 1.
 - **Don't `app_quit` a crashed game.** After the first crash, `app_quit` got no reply and the console dropped off the network until rebooted. If klog shows `notifyAppCrash`, empty `plugins.ini` and ask the user instead.
-- **No PSVR → "Connect PlayStation VR" dialog.** The game opens it repeatedly (the player imports `libSceHmdSetupDialog`), and Cancel just reopens it. The game process and the plugin still run behind it, so steps 4–5 can be tested headset-less. Anything that needs the menu needs the PSVR connected, or a native bypass (see risk 3).
+- **Crash triage:** klog's crash block gives `rip` and a backtrace. Subtract the module base (`0x806c0000` for `Il2CppUserAssemblies.prx`) and look the offset up in `redux/cs/il2cpp.cs` (`// 0xSTART-0xEND` ranges). Addresses around `0x01000000` are `eboot.bin` (Unity player).
+- **No PSVR → "Connect PlayStation VR" dialog.** The game opens it repeatedly (the player imports `libSceHmdSetupDialog`), and Cancel just reopens it. The game process and the plugin still run behind it, so steps 4–5 can be tested headset-less. Anything that needs the menu needs the PSVR connected, or a native bypass (see risk 3). From step 5 on, the PSVR stays connected (not worn).
 
 Step 7 must check that the game's `scePadReadState` sees NetPad input. If it does, the whole FPFC flow is scriptable. A command socket in the plugin (`start-level <id> <difficulty>`, etc.) then becomes optional.
 
@@ -171,13 +172,25 @@ Step 7 must check that the game's `scePadReadState` sees NetPad input. If it doe
    2.189 [FPFC] FirstPersonFlyingControllerEnableHandler.InstallDependencies at 82265c50 (rva 0x1ba5c50, dump 0x1ba5c50) -> MATCH
    ```
 
-   - **Name lookup and the offline dump agree:** runtime address − module base = dump address. `il2cpp_get_corlib` polling detects `il2cpp_init` safely.
+   - **Name lookup and the offline dump agree:** runtime address − module base = dump address. (`il2cpp_get_corlib` polling turned out to be unsafe: see step 5.)
    - **The entry points need `force_align_arg_pointer`.** GoldHEN calls `plugin_load` with a misaligned stack, and with `-O2` the first aligned SSE store crashed the game (this is what took the console down).
    - **Timing:** the runtime is ready about 2.2 s into the process, so step 5's hooks must be installed right then (no sleeps) to beat `BSAppInit`.
    - **Hooking needs a RIP-relative-safe detour.** GoldHEN's `Detour` copies the first 14 bytes verbatim, which breaks IL2CPP prologues that begin with `[rip+X]` loads. Write a relocating detour in the bridge for step 5: trampoline within ±2 GB of the target, with disp32 / rel32 fix-ups via HDE64.
-5. **Turn on the built-in FPFC.** Hook `CustomizableEnvironmentCommandLineArgsProvider.GetCommandLineArgs` → `{"fpfc"}` (fallback: `InstallDependencies` + `set_flyingControllerEnabled(true)`). This also proves the hooking works.
-   - Check with a screenshot that the view is now mono, at eye height (0, 1.7, 0), and no longer follows the headset.
-   - Log whether `FirstPersonFlyingControllerEnableHandler` actually exists in the PS4 menu scene. Its `InstallDependencies` should be called.
+5. ✅ **Turn on the built-in FPFC.** Done 2026-12-16, with the PSVR connected (not worn). `src/fpfc.c` + the relocating detour `src/bridge/hook.c` (host test: `tests/host/hook_test.c`, run in the build image against real prologues from the PRX). Verified on the console:
+
+   ```
+    2.365 [FPFC] IL2CPP runtime ready (il2cpp_init returned), corlib=210b0b1b8
+    2.383 [FPFC] FPFC hooks installed, 0 failed
+   21.312 [FPFC] FirstPersonFlyingControllerEnableHandler.InstallDependencies(2c1e1da50): flyingControllerEnabled=0
+   21.312 [FPFC]   FPFC flag didn't take, forcing flyingControllerEnabled = true
+   21.313 [FPFC] FirstPersonFlyingController.OnEnable(2c1dc77e0): FPFC is turning on
+   ```
+
+   - **The handler exists on PS4** and `InstallDependencies` runs about 21 s after launch. The game then reaches the health warning and keeps running.
+   - **The launch-argument route is dead on PS4.** `CustomizableEnvironmentCommandLineArgsProvider.GetCommandLineArgs` is hooked but never called, so the flag comes from the fallback: wrap `InstallDependencies` and call `set_flyingControllerEnabled(true)` after the original. The hook is kept, harmless, in case a later path calls it. Side effect: the health warning is still shown (on PC, `fpfc` skips it).
+   - **Hook `il2cpp_init`, don't poll `il2cpp_get_corlib`.** corlib becomes non-null *during* `il2cpp_init`, and calling `domain_get`/`thread_attach` then crashed the game. The bridge (`bridge_start`) now hooks `il2cpp_init` / `il2cpp_init_utf16` and runs the ready callback on the game's main thread right after init returns, before any managed code.
+   - **Value-type parameters larger than 16 bytes are passed on the stack.** `InstallDependencies` takes `CommandLineParserResult` (a 24-byte struct) by value. Declaring it as a pointer in the hook shifted every later argument and handed the original a garbage struct. Zenject's install then failed quietly and the game crashed later in `HMUI.HierarchyManager.Start` (null `_gameScenesManager`). Check every hooked signature in `il2cpp.cs` for structs.
+   - **Not checked yet:** what the FPFC camera looks like (TV output vs. headset view), and whether it still follows the headset. That's the first thing step 7 sees once there's input.
 6. **Presence:** hook the `PSVRHelper` focus/mounted getters and suppress the focus-captured/unmounted events while FPFC is on. No pause with the headset on the desk, and a level doesn't start paused.
 7. **Input:**
    - Hook `Input.GetKey` (WASD/Space/Ctrl from the DS4 left stick and L1/R1) and `Input.GetMouseButton(0)` (R2).
@@ -205,7 +218,7 @@ FPFCMode/
 
 1. **Dump tools vs the PS4 PRX.** They may need header patching or manual registration addresses. The runtime dumper is the fallback.
 2. **Native pose application.** If the PSVR XR plugin sets the camera pose below the managed layer, managed hooks won't be enough. Then hook `PSVRXRSDKPlugin.prx` or the `sceVrTracker` / `sceHmd` pose reads (e.g. `sceVrTrackerGetResult`). That's more invasive, but it doesn't depend on the game's code.
-3. **PSVR connected but not worn** is the target setup. Without the PSVR attached, the game loops on the system "Connect PlayStation VR" dialog (confirmed in step 4). Bypassing that would mean hooking the native `sceHmd*` / `sceHmdSetupDialog*` imports in `eboot.bin` (GoldHEN can hook imports) to report a connected headset. It's doable, but there would be no tracking data behind it, and it's a separate piece of work. Siggi's call: keep the PSVR connected for menu tests, or add the bypass as an extra step.
+3. **PSVR connected but not worn** is the target setup. Without the PSVR attached, the game loops on the system "Connect PlayStation VR" dialog (confirmed in step 4). Bypassing that would mean hooking the native `sceHmd*` / `sceHmdSetupDialog*` imports in `eboot.bin` (GoldHEN can hook imports) to report a connected headset. It's doable, but there would be no tracking data behind it, and it's a separate piece of work. Decision (step 5): keep the PSVR connected; no bypass for now.
 4. **Pad conflicts.** The game or system may already react to some buttons. Choose mappings that don't collide, and swallow input while FPFC is active.
 5. **NetPad visibility.** If the game doesn't see the virtual pad through `scePadReadState`, agent-driven testing needs the command socket instead.
 6. **Plugin load timing.** GoldHEN loads plugins early, so wait for the IL2CPP module and for `il2cpp_init` to finish.

@@ -32,6 +32,10 @@ typedef struct Il2CppApi {
     Il2CppThread *(*thread_attach)(Il2CppDomain *);
     Il2CppString *(*string_new)(const char *);
     Il2CppArray *(*array_new)(Il2CppClass *, uintptr_t);
+    uintptr_t (*array_length)(Il2CppArray *);
+    uint16_t *(*string_chars)(Il2CppString *);
+    int32_t (*string_length)(Il2CppString *);
+    void (*gc_wbarrier_set_field)(Il2CppObject *, void **, void *); // optional
 } Il2CppApi;
 
 typedef struct Il2CppModule {
@@ -48,8 +52,15 @@ extern Il2CppModule il2cpp_module;
 bool bridge_wait_for_module(uint32_t timeout_ms);
 // Resolves the il2cpp_* exports. Returns the number that failed (0 = all good).
 int bridge_resolve_api(void);
-// Blocks until il2cpp_init has run (corlib loaded), then attaches the calling thread.
-bool bridge_wait_for_runtime(uint32_t timeout_ms);
+// Called once, as soon as il2cpp_init has returned. Normally runs on the game's main thread
+// (inside the il2cpp_init hook) before any managed code: install game hooks here.
+typedef void (*bridge_ready_fn)(void);
+
+// Waits for the module, resolves the API and hooks il2cpp_init so `on_ready` runs right after
+// it. Call from a plugin thread. Returns false if the bridge can't work.
+bool bridge_start(uint32_t timeout_ms, bridge_ready_fn on_ready);
+// Blocks until `on_ready` has run (or timeout).
+bool bridge_wait_ready(uint32_t timeout_ms);
 
 // Lookups. `assembly` may be NULL to search every image (e.g. "Main.dll").
 Il2CppClass *bridge_find_class(const char *assembly, const char *ns, const char *name);
@@ -59,3 +70,9 @@ const MethodInfo *bridge_find_method(const char *assembly, const char *ns, const
 uintptr_t bridge_method_addr(const char *assembly, const char *ns, const char *klass,
                              const char *method, int argc);
 static inline uintptr_t bridge_rva(uintptr_t addr) { return addr ? addr - il2cpp_module.base : 0; }
+
+// Array/string helpers (64-bit IL2CPP layout: object header 16 bytes, array data at +32).
+static inline void **bridge_array_data(Il2CppArray *a) { return (void **)((uint8_t *)a + 32); }
+void bridge_array_set_ref(Il2CppArray *a, uintptr_t index, void *value);
+// Copies an Il2CppString into `out` as ASCII ('?' for non-ASCII). Returns out.
+char *bridge_string_ascii(Il2CppString *s, char *out, size_t cap);
