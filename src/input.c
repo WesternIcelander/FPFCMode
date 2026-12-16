@@ -18,7 +18,9 @@
 // not hooked as managed methods. The replacements call Unity's original first.
 //
 // The pad is read once per frame (in the LookRotation hook) with scePadReadState, which doesn't
-// consume anything from the game's own pad reads.
+// consume anything from the game's own pad reads. LookRotation only runs while FPFC is on, so in
+// VR (fpfc.ini enabled = auto with a headset) the pad is never read and every mapping is inert.
+// Look speed and invert-Y come from fpfc.ini.
 
 #include "input.h"
 
@@ -32,11 +34,11 @@
 
 #include "bridge/hook.h"
 #include "bridge/il2cpp_bridge.h"
+#include "config.h"
 #include "log.h"
 
 #define STICK_DEADZONE 0.2f // fraction of full deflection
 #define MOVE_THRESHOLD 0.5f // stick deflection that counts as a key press
-#define LOOK_SPEED_DEG 120.0f // degrees per second at full deflection
 #define PAD_RETRY_US 1000000
 
 // KeyCode values (UnityEngine.KeyCode)
@@ -145,8 +147,11 @@ static void hook_LookRotation(void *self, void *character, void *camera, const M
 
     if (g_pad.valid && (g_pad.rx != 0.0f || g_pad.ry != 0.0f) && dt > 0.0f) {
         const float deg2rad = 3.14159265f / 180.0f;
-        float yaw = g_pad.rx * LOOK_SPEED_DEG * dt * deg2rad;   // right = turn right
-        float pitch = g_pad.ry * LOOK_SPEED_DEG * dt * deg2rad; // stick down (y > 0) = look down
+        float speed = g_config.look_speed * dt * deg2rad;
+        float yaw = g_pad.rx * speed;   // right = turn right
+        float pitch = g_pad.ry * speed; // stick down (y > 0) = look down
+        if (g_config.invert_y)
+            pitch = -pitch;
         Quat *character_rot = (Quat *)((uint8_t *)self + MOUSELOOK_CHARACTER_TARGET_ROT);
         Quat *camera_rot = (Quat *)((uint8_t *)self + MOUSELOOK_CAMERA_TARGET_ROT);
         // Same as MouseLook: character *= Euler(0, yaw, 0); camera *= Euler(pitch, 0, 0).

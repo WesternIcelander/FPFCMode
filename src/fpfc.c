@@ -1,5 +1,9 @@
 // Step 5: switch on the game's built-in FPFC (see PLAN.md "Chosen approach").
 //
+// fpfc.ini's `enabled` (src/config.h) decides when: off installs nothing; on does everything
+// below from launch; auto leaves the "Connect PlayStation VR" dialog alone and turns FPFC on
+// only if the player cancels it (no headset), see "auto mode" below.
+//
 // 1. CommandLineParser.GetCommandLineArgs() gets "fpfc" appended, as the PC launch option would
 //    (called ~8.8 s after launch). On PS4 that option turns FPFC on, skips the health warning,
 //    and makes PSVRDeviceManager skip its headset requirement (_debugSkipHmdRequirement).
@@ -19,6 +23,7 @@
 #include <string.h>
 
 #include "bridge/hook.h"
+#include "config.h"
 #include "bridge/il2cpp_bridge.h"
 #include "log.h"
 
@@ -51,6 +56,15 @@ static const MethodInfo *g_xr_manager;    // XRGeneralSettings.get_Manager
 static const MethodInfo *g_xr_loader;     // XRManagerSettings.get_activeLoader
 static const MethodInfo *g_disable_vr;    // PSVRLoader.DisableVRAndEnable2DReprojection
 
+// FPFC is on for this session. Set at launch (enabled = on) or when the player cancels the
+// headset dialog (enabled = auto). Read by every hook; never cleared.
+static volatile int g_active;
+static void *g_psvr_device_manager; // PSVRDeviceManager, seen in Tick
+#define PSVRDM_DEBUG_SKIP_HMD_REQUIREMENT 0x4A
+#define FPFC_MOVE_SENSITIVITY 0x20 // FirstPersonFlyingController._moveSensitivity
+
+bool fpfc_active(void) { return g_active; }
+
 static Il2CppClass *g_string_class;
 static const MethodInfo *g_get_enabled; // FirstPersonFlyingControllerEnableHandler.get_flyingControllerEnabled
 static const MethodInfo *g_set_enabled; // ...set_flyingControllerEnabled
@@ -77,6 +91,11 @@ static Il2CppArray *hook_GetCommandLineArgs(const MethodInfo *mi)
         }
     }
 
+    if (!g_active) {
+        if (log_it)
+            LOG("  FPFC not on (yet), not adding \"" FPFC_ARG "\"");
+        return args;
+    }
     for (uintptr_t i = 0; i < n; i++)
         if (str_equals_ascii((Il2CppString *)bridge_array_data(args)[i], FPFC_ARG))
             return args;
@@ -103,7 +122,7 @@ static void hook_InstallDependencies(void *self, CommandLineParserResult result,
     bool enabled = g_get_enabled ? ((GetBool_fn)g_get_enabled->methodPointer)(self, g_get_enabled) : false;
     LOG("FirstPersonFlyingControllerEnableHandler.InstallDependencies(%p): flyingControllerEnabled=%d", self,
         enabled);
-    if (!enabled && g_set_enabled) {
+    if (!enabled && g_active && g_set_enabled) {
         LOG("  FPFC flag didn't take, forcing flyingControllerEnabled = true");
         ((SetBool_fn)g_set_enabled->methodPointer)(self, true, g_set_enabled);
     }
@@ -161,6 +180,14 @@ static void hook_OnEnable(void *self, const MethodInfo *mi)
     LOG("FirstPersonFlyingController.OnEnable(%p): FPFC is turning on", self);
     orig_OnEnable(self, mi);
     LOG("FirstPersonFlyingController.OnEnable done");
+    // move_speed scales the game's own value; remember it so a second OnEnable doesn't compound.
+    static float base_move;
+    float *move = (float *)((uint8_t *)self + FPFC_MOVE_SENSITIVITY);
+    if (base_move == 0.0f)
+        base_move = *move;
+    *move = base_move * g_config.move_speed;
+    if (g_config.move_speed != 1.0f)
+        LOG("move speed %.2f -> %.2f", base_move, *move);
     enter_2d_mode();
     reapply_camera(self);
 }
@@ -190,12 +217,37 @@ static int fake_OpenAsyncNative(int user_id, bool disable_handover_screen)
 
 static void hook_Tick(void *self, const MethodInfo *mi)
 {
+    g_psvr_device_manager = self;
     orig_Tick(self, mi);
     if (g_dialog_cancel_pending && g_fire_dialog) {
         g_dialog_cancel_pending = 0;
         LOG("firing HmdSetupDialog completed (Finished, UserCanceled)");
         ((FireDialog_fn)g_fire_dialog->methodPointer)(DIALOG_STATUS_FINISHED, DIALOG_RESULT_USER_CANCELED, g_fire_dialog);
     }
+}
+
+// auto mode. The game shows the real dialog when no headset is connected. On UserCanceled,
+// SetupHmdDeviceAsync opens it again unless PSVRDeviceManager._debugSkipHmdRequirement is set, and
+// otherwise carries on without a headset. So when the result arrives (before the game's handler
+// sees it), set that flag and turn FPFC on. A connected headset never shows the dialog: VR as usual.
+static FireDialog_fn orig_FireDialog;
+
+static void activate(const char *why)
+{
+    if (g_active)
+        return;
+    g_active = 1;
+    if (g_psvr_device_manager)
+        *((uint8_t *)g_psvr_device_manager + PSVRDM_DEBUG_SKIP_HMD_REQUIREMENT) = 1;
+    LOG("FPFC on: %s (PSVRDeviceManager %p)", why, g_psvr_device_manager);
+}
+
+static void hook_FireDialog(int status, int result, const MethodInfo *mi)
+{
+    LOG("HmdSetupDialog completed: status %d, result %d", status, result);
+    if (result == DIALOG_RESULT_USER_CANCELED && g_config.enabled == FPFC_MODE_AUTO)
+        activate("headset dialog cancelled");
+    orig_FireDialog(status, result, mi);
 }
 
 static bool hook_EnableVR(void *self, const MethodInfo *mi)
@@ -209,6 +261,13 @@ static bool hook_EnableVR(void *self, const MethodInfo *mi)
 int fpfc_install_hooks(void)
 {
     int failed = 0;
+
+    if (g_config.enabled == FPFC_MODE_OFF) {
+        LOG("enabled = off: FPFC hooks not installed");
+        return 0;
+    }
+    if (g_config.enabled == FPFC_MODE_ON)
+        activate("enabled = on");
 
     g_string_class = bridge_find_class("mscorlib", "System", "String");
 
@@ -252,6 +311,11 @@ int fpfc_install_hooks(void)
     const MethodInfo *tick = bridge_find_method("HMLib", "", "PSVRDeviceManager", "Tick", 0);
     if (!g_fire_dialog || !hook_install("PSVRDeviceManager.Tick", method_ptr(tick), (void *)hook_Tick, (void **)&orig_Tick)) {
         failed++;
+    } else if (!hook_install("HmdSetupDialog.FireCompleted", method_ptr(g_fire_dialog), (void *)hook_FireDialog,
+                             (void **)&orig_FireDialog)) {
+        failed++;
+    } else if (g_config.enabled == FPFC_MODE_AUTO) {
+        LOG("enabled = auto: the headset dialog stays; cancelling it turns FPFC on");
     } else if (!il2cpp.add_internal_call || !il2cpp.resolve_icall) {
         LOG("il2cpp_add_internal_call missing, the PSVR setup dialog will still open");
         failed++;

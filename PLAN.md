@@ -19,7 +19,7 @@ The main user is the CustomMaps mod (`../CustomMaps/`). Agents working on it sho
 | Build environment | ✅ Docker Desktop 28.5 (Hyper-V backend). ✅ Build image `ps4-goldhen-build` (`docker/Dockerfile`, wrapper `docker/build.sh`) builds GoldHEN's plugin template |
 | Console access | ✅ `ps4` MCP: FTP, klog, screenshots, app launch/quit, virtual pad (attach first, see "Test loop") all used successfully |
 | IL2CPP dump | ✅ Done (step 3): PS4 dump + PC decompile, built-in FPFC confirmed present |
-| Plugin code | ✅ Step 5: built-in FPFC on, and the game starts **without a PSVR** straight to the main menu (no button presses). ✅ Steps 6–8: no pause without a headset, and DS4 / NetPad drives FPFC (move, look, click, scroll) from the menu into a level. ⬜ Step 9 next |
+| Plugin code | ✅ Step 5: built-in FPFC on, and the game starts **without a PSVR** straight to the main menu (no button presses). ✅ Steps 6–9: no pause without a headset, DS4 / NetPad drives FPFC from the menu into a level, and `fpfc.ini` (`enabled` on / off / auto). ⬜ Step 10 next |
 
 ## Environment
 
@@ -212,7 +212,10 @@ Step 7 must check that the game's `scePadReadState` sees NetPad input. If it doe
    - A USB mouse works with no plugin help (reported by Siggi): Unity's `Mouse.current` sees the PS4 mouse. **Not done:** the mouse wheel still doesn't scroll. Legacy `Input.mouseScrollDelta` could feed the same `GetAnyJoystickMaxAxis` hook (untested).
    - **NetPad input reaches the plugin** once it is the only controller on the profile. After a failed attach and a `pad_stop`/`pad_start`, the profile showed two controllers and the plugin read the dead one (sticks stuck at 128). A console restart cleared it. The plugin only reads pad 0 of the initial user; it doesn't pick between several controllers.
 8. ✅ **Menu pointer + click.** Done 2026-12-16. An agent with the virtual pad went Solo → song (D-pad scroll, R2) → Play, aiming with the right stick: the pointer is the centre of the screen. Aiming from screenshots: at 640 px wide, the focal length is about 259 px, so a target `dx` px off centre is `atan(dx/259)` away, and full stick turns 120°/s.
-9. **Toggle + config:** L3+R3 toggle (flips `flyingControllerEnabled`), and `fpfc.ini` with `enabled_on_start`, `look_sensitivity`, `move_speed`, `invert_y`.
+9. ✅ **Config.** Done 2026-12-16. `src/config.c` reads `/data/beatsaber/fpfc.ini` at plugin load (sample: `fpfc.ini` in the repo): `enabled` (on / off / auto, default auto), `look_speed` (120°/s), `move_speed` (multiplier on `_moveSensitivity`, which is 3.0), `invert_y`. Unknown keys and bad values are logged and ignored. **The test console has `enabled = on`** so agents launch straight to the menu.
+   - **No in-game toggle (dropped, Siggi's call).** The PC game has none either: `FirstPersonFlyingControllerEnableHandler` declares `kKeyToToggleFPFC = F11` but never reads it, and sets FPFC once from the `fpfc` option. Without a headset, turning FPFC off would leave no usable view.
+   - **`auto`** (Siggi's design): the plugin leaves the "Connect PlayStation VR" dialog alone. `SetupHmdDeviceAsync` reopens it on `UserCanceled` unless `PSVRDeviceManager._debugSkipHmdRequirement` (0x4A) is set. The plugin hooks the managed `HmdSetupDialog.FireHmdSetupDialogCompleted` (Unity calls it with the result), and on `UserCanceled` sets that flag (the manager comes from the `Tick` hook) and turns FPFC on before the game's handler runs. The second `GetCommandLineArgs` call comes after the dialog, so "fpfc" still gets appended and the health warning is skipped. All the FPFC and input hooks are installed at launch either way, and do nothing until FPFC is on.
+   - Verified with the PSVR off: `on` → menu with no input; `auto` → real dialog, Circle, menu in FPFC; `off` → no hooks, and the dialog reopens after Circle (stock behaviour). **Not yet verified:** `auto` with the PSVR connected (expected: no dialog, normal VR).
 10. **In level:** FPFC camera in gameplay. Check that the pause menu, level end and results all still work.
 11. **Extras:** crosshair, and optionally the command socket (see "Test loop").
 
@@ -223,6 +226,7 @@ FPFCMode/
   PLAN.md
   Makefile          OpenOrbis / GoldHEN SDK build (runs inside the Docker image)
   docker/           Dockerfile (+ build.ps1 / build.sh wrappers)
+  fpfc.ini          sample settings (deploy to /data/beatsaber/fpfc.ini)
   src/  include/    plugin sources
   tools/            only what the ps4 MCP doesn't cover
   docs/             hooked methods and findings, per game version

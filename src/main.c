@@ -10,6 +10,7 @@
 #include <orbis/libkernel.h>
 
 #include "bridge/il2cpp_bridge.h"
+#include "config.h"
 #include "fpfc.h"
 #include "input.h"
 #include "log.h"
@@ -33,7 +34,10 @@ static volatile int g_hooks_failed = -1;
 // Runs on the game's main thread right after il2cpp_init returns, before any managed code.
 static void on_runtime_ready(void)
 {
-    g_hooks_failed = fpfc_install_hooks() + input_install_hooks();
+    int failed = fpfc_install_hooks();
+    if (g_config.enabled != FPFC_MODE_OFF)
+        failed += input_install_hooks();
+    g_hooks_failed = failed;
 }
 
 static void *attr_entry main_thread(void *arg)
@@ -76,7 +80,8 @@ int32_t attr_public attr_entry plugin_load(int32_t argc, const char *argv[])
         LOG("loaded v%x (%s), sys_sdk_proc_info failed", FPFC_VERSION, FPFC_GIT_REV);
     }
 
-    notify("FPFC plugin loaded (%s)", FPFC_GIT_REV);
+    config_load();
+    notify("FPFC plugin loaded (%s), enabled = %s", FPFC_GIT_REV, config_mode_name(g_config.enabled));
 
     OrbisPthread thread;
     int rc = scePthreadCreate(&thread, NULL, main_thread, NULL, "fpfc_main");
