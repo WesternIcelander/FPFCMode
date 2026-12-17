@@ -152,11 +152,14 @@ static void pad_poll(void)
 }
 
 static UiFrame g_look;     // the last MouseLook.LookRotation call (FPFC camera control)
-static uint64_t g_look_us; // ... and when
+static uint32_t g_look_tick; // ... and in which tick (input_tick count)
+static uint32_t g_tick;      // PSVRDeviceManager.Tick frames seen while FPFC is on
 
 bool input_look_frame(UiFrame *out)
 {
-    bool fresh = g_look_us && sceKernelGetProcessTime() - g_look_us < 200000;
+    // Running if LookRotation ran this frame or the one before (counted in frames, not time, so
+    // a long frame, e.g. while a level list reloads, doesn't look like the control stopped).
+    bool fresh = g_look_tick && g_tick - g_look_tick <= 2;
     if (fresh)
         *out = g_look;
     else
@@ -183,7 +186,7 @@ static void hook_LookRotation(void *self, void *character, void *camera, const M
     g_look.mouselook = self;
     g_look.character = character;
     g_look.camera = camera;
-    g_look_us = sceKernelGetProcessTime();
+    g_look_tick = g_tick ? g_tick : 1;
     uint64_t now = sceKernelGetProcessTime();
     float dt = g_pad.last_frame_us ? (float)(now - g_pad.last_frame_us) / 1e6f : 0.0f;
     g_pad.last_frame_us = now;
@@ -270,6 +273,7 @@ static Vec2 hook_GetAnyJoystickMaxAxis(void *self, const MethodInfo *mi)
 
 void input_tick(void)
 {
+    g_tick++;
     pad_poll();
     g_frame_key = __atomic_exchange_n(&g_pending_key, 0, __ATOMIC_ACQ_REL);
     g_frame_menu_down = __atomic_exchange_n(&g_pending_menu, 0, __ATOMIC_ACQ_REL) != 0;

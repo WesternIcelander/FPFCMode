@@ -53,6 +53,8 @@ static bool g_init_done, g_init_ok;
 static Il2CppClass *c_monobehaviour, *c_click, *c_down, *c_selectable, *c_interactable, *c_canvas,
     *c_canvas_group, *c_rect_transform, *c_camera, *c_tmp_text, *c_rect_mask, *c_mask, *c_curved, *c_toggle;
 static Il2CppObject *t_monobehaviour, *t_canvas, *t_canvas_group, *t_camera, *t_tmp_text, *t_rect_mask, *t_mask, *t_curved;
+static Il2CppObject *t_hover_hint; // optional: HMUI.HoverHint, labels for icon-only buttons
+#define HOVER_HINT_TEXT 0x20       // HoverHint._text (string)
 static const MethodInfo *m_find_objects, *m_name, *m_transform, *m_game_object, *m_get_component,
     *m_in_children, *m_in_parent, *m_one_in_parent, *m_active_enabled, *m_position, *m_parent,
     *m_transform_point, *m_inverse_dir, *m_rect, *m_world_to_screen, *m_pixel_w, *m_pixel_h, *m_alpha,
@@ -85,6 +87,10 @@ static bool ui_init(void)
     m_camera_main = bridge_find_method_rva(CORE, "UnityEngine", "Camera", 0x02DF8530); // get_main (static)
     m_is_on = bridge_find_method_rva("UnityEngine.UI", "UnityEngine.UI", "Toggle", 0x031BF2C0); // get_isOn
     t_curved = bridge_type_object(c_curved);
+    Il2CppClass *c_hover_hint = bridge_find_class(NULL, "HMUI", "HoverHint");
+    t_hover_hint = c_hover_hint ? bridge_type_object(c_hover_hint) : NULL;
+    if (!t_hover_hint)
+        LOG("ui: HMUI.HoverHint not found, icon-only buttons stay unlabelled");
     t_rect_mask = bridge_type_object(c_rect_mask);
     t_mask = bridge_type_object(c_mask);
     t_monobehaviour = bridge_type_object(c_monobehaviour);
@@ -224,6 +230,11 @@ static size_t managed_utf8(Il2CppString *s, char *out, size_t cap)
     return n;
 }
 
+static void out_json_str(UiOut *o, const char *s);
+
+// {"ok":false,"error":"..."} with the message JSON-escaped (it may quote user input).
+static void out_error(UiOut *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
 static void out_json_str(UiOut *o, const char *s)
 {
     out_add(o, "\"");
@@ -234,6 +245,18 @@ static void out_json_str(UiOut *o, const char *s)
         else out_add(o, "%c", ch);
     }
     out_add(o, "\"");
+}
+
+static void out_error(UiOut *o, const char *fmt, ...)
+{
+    char msg[768];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    out_add(o, "{\"ok\":false,\"error\":");
+    out_json_str(o, msg);
+    out_add(o, "}");
 }
 
 // --- Listing ----------------------------------------------------------------------------------
@@ -368,6 +391,16 @@ static void label_of(void *component, char *out, size_t cap)
         len += (size_t)snprintf(out + len, cap - len, "%s%s", len ? " | " : "", buf);
         if (len >= cap)
             len = cap - 1;
+    }
+    if (len || !t_hover_hint)
+        return;
+    // No text: icon-only buttons (e.g. the Solo level categories) carry their name as a hover hint.
+    Il2CppArray *hints = components(m_in_children, component, t_hover_hint);
+    n = hints ? il2cpp.array_length(hints) : 0;
+    for (uintptr_t i = 0; i < n; i++) {
+        void *h = bridge_array_data(hints)[i];
+        if (alive(h) && managed_utf8(*(Il2CppString **)((uint8_t *)h + HOVER_HINT_TEXT), out, cap))
+            return;
     }
 }
 
@@ -510,8 +543,13 @@ static struct {
     bool active;
     int id;
     int frame;
+    int missed; // frames in a row without the FPFC camera control
     bool pressed;
 } g_click;
+
+// A click survives this many frames in a row without the camera control (a long frame while a
+// list reloads, or the control pausing briefly) before it gives up.
+#define CLICK_MAX_MISSED 30
 
 static Quat axis_quat(float ax, float ay, float angle)
 {
@@ -567,25 +605,52 @@ static bool click_start(const char *arg, const UiFrame *f, UiOut *o)
     long id = strtol(arg, &end, 10);
     bool by_id = *arg && *end == 0;
     if (!by_id) {
-        // By text: list afresh, then take the first visible, interactable match on label or name
-        // (on-screen items sort first). Exact label matches win over partial ones.
+        // By text: list afresh. An exact label or name match (case-insensitive) wins, among all
+        // visible elements: the first interactable one (on-screen items sort first), or an error
+        // if it can't be clicked right now, never a different element. Only with no exact match
+        // at all, a partial match, and only if it is the only interactable one.
         list_items(camera_of(f));
         id = -1;
-        for (int pass = 0; pass < 2 && id < 0; pass++)
-            for (int i = 0; i < g_count && id < 0; i++) {
-                const Item *it = &g_items[i];
-                if (!it->interactable)
-                    continue;
-                bool hit = pass == 0 ? (strcasecmp(it->label, arg) == 0 || strcasecmp(it->name, arg) == 0)
-                                     : (lower_contains(it->label, arg) || lower_contains(it->name, arg));
-                if (hit)
-                    id = i;
-            }
-        if (id < 0) {
-            out_add(o, "{\"ok\":false,\"error\":\"no visible interactable element matches ");
-            out_json_str(o, arg);
-            out_add(o, "\"}");
+        int exact = -1;
+        for (int i = 0; i < g_count && id < 0; i++) {
+            const Item *it = &g_items[i];
+            if (strcasecmp(it->label, arg) != 0 && strcasecmp(it->name, arg) != 0)
+                continue;
+            if (exact < 0)
+                exact = i;
+            if (it->interactable)
+                id = i;
+        }
+        if (id < 0 && exact >= 0) {
+            out_error(o, "element %d \"%s\" (%s) matches \"%s\" but isn't interactable right now", exact,
+                      g_items[exact].label, g_items[exact].path, arg);
             return false;
+        }
+        if (id < 0) {
+            int hits[8], nh = 0;
+            for (int i = 0; i < g_count; i++) {
+                const Item *it = &g_items[i];
+                if (it->interactable && (lower_contains(it->label, arg) || lower_contains(it->name, arg))) {
+                    if (nh < 8)
+                        hits[nh] = i;
+                    nh++;
+                }
+            }
+            if (nh == 0) {
+                out_error(o, "no visible interactable element matches \"%s\"", arg);
+                return false;
+            }
+            if (nh > 1) {
+                char list[512];
+                size_t len = 0;
+                for (int j = 0; j < nh && j < 8 && len < sizeof(list); j++)
+                    len += (size_t)snprintf(list + len, sizeof(list) - len, "%s%d \"%s\"", j ? ", " : "",
+                                            hits[j], g_items[hits[j]].label[0] ? g_items[hits[j]].label : g_items[hits[j]].name);
+                out_error(o, "\"%s\" partly matches %d elements, use the full label or an id: %s%s", arg, nh, list,
+                          nh > 8 ? ", ..." : "");
+                return false;
+            }
+            id = hits[0];
         }
     }
     void *comp = item_target((int)id);
@@ -596,6 +661,7 @@ static bool click_start(const char *arg, const UiFrame *f, UiOut *o)
     g_click.active = true;
     g_click.id = (int)id;
     g_click.frame = 0;
+    g_click.missed = 0;
     g_click.pressed = false;
     LOG("ui: clicking %ld \"%s\" (%s)", id, g_items[id].label, g_items[id].path);
     return true;
@@ -604,10 +670,15 @@ static bool click_start(const char *arg, const UiFrame *f, UiOut *o)
 static bool click_step(const UiFrame *f, UiOut *o)
 {
     if (!f->mouselook) {
+        // Hold the button state and wait; only give up if the control stays away.
+        if (++g_click.missed <= CLICK_MAX_MISSED)
+            return true;
         g_click.active = false;
-        out_add(o, "{\"ok\":false,\"error\":\"the FPFC camera control stopped during the click\"}");
+        out_error(o, "the FPFC camera control stopped for %d frames during the click (%s)", CLICK_MAX_MISSED,
+                  g_click.frame >= AIM_FRAMES ? "the press was sent" : "before the press");
         return false;
     }
+    g_click.missed = 0;
     void *comp = item_target(g_click.id);
     if (!comp) {
         g_click.active = false;

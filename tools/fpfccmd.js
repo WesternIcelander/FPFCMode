@@ -20,7 +20,9 @@ s.on('data', d => {
     if (i < 0) return;
     const line = buf.slice(0, i);
     s.end();
-    const j = JSON.parse(line);
+    let j;
+    try { j = JSON.parse(line); }
+    catch (e) { console.log(line); console.error('fpfccmd: reply is not valid JSON:', e.message); process.exitCode = 2; return; }
     if (!j.ok) process.exitCode = 1;
     if (!pretty || !j.items) { console.log(line); return; }
     console.log(`camera ${j.camera}, ${j.count} element(s)`);
